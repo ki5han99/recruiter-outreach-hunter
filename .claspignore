@@ -1,0 +1,5 @@
+README.md
+SCRIPT_PROPERTIES.template.txt
+.appsscript.json.swp
+.git/**
+.gitignore

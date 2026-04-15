@@ -1,0 +1,683 @@
+const LABEL_NAMES = {
+  drafted: 'RecruiterOutreach-Drafted',
+  sent: 'RecruiterOutreach-Sent',
+};
+
+const HUNTER_BASE_URL = 'https://api.hunter.io/v2';
+const OUTREACH_STATE_KEY = 'OUTREACH_STATE_JSON';
+
+const DEFAULT_INTRO_TEMPLATE = [
+  'Hi {{firstName}},',
+  '',
+  "I'm {{fullName}}, a {{targetRole}} with {{shortSummary}}.",
+  '',
+  "I'm currently exploring relevant opportunities and would be glad to connect if there's a fit{{companySuffix}}. I've attached my resume for reference.",
+  '',
+  'Best,',
+  '{{fullName}}',
+  '{{phoneNumber}}',
+  '{{contactEmail}}',
+  '{{linkedinUrl}}',
+].join('\n');
+
+const DEFAULT_SUBJECT_TEMPLATE = '{{fullName}} | {{targetRole}}';
+
+function setupRecruiterOutreach() {
+  ensureLabels_();
+
+  const properties = PropertiesService.getScriptProperties();
+  const existing = properties.getProperties();
+  const defaults = {
+    FULL_NAME: 'Sai Nanda Kishan Edimadakala',
+    TARGET_ROLE: 'data engineer',
+    SHORT_SUMMARY:
+      'experience building scalable data pipelines, cloud data platforms, and analytics systems across AWS, Spark, Redshift, and GenAI workflows',
+    CONTACT_EMAIL: 'edimadakala.kishan@gmail.com',
+    PHONE_NUMBER: '+1 (945) 444-7666',
+    LINKEDIN_URL: 'https://www.linkedin.com/in/sai-nanda-kishan-edimadakala/',
+    PORTFOLIO_URL: '',
+    RESUME_FILE_ID: 'PUT_GOOGLE_DRIVE_FILE_ID_HERE',
+    DELIVERY_MODE: 'draft',
+    HUNTER_API_KEY: 'PUT_HUNTER_API_KEY_HERE',
+    TARGET_DOMAINS: 'stripe.com,databricks.com,snowflake.com',
+    HUNTER_DEPARTMENT: 'hr',
+    HUNTER_EMAIL_TYPE: 'personal',
+    HUNTER_SENIORITIES: 'senior,executive',
+    MIN_CONFIDENCE: '85',
+    MAX_CONTACTS_PER_DOMAIN: '10',
+    MAX_CONTACTS_PER_RUN: '15',
+    ALLOWED_VERIFICATION_STATUSES: 'valid',
+    MIN_ACCEPT_ALL_SCORE: '90',
+    RECRUITER_POSITION_KEYWORDS:
+      'recruiter,recruiting,talent acquisition,talent partner,talent sourcer,sourcer,staffing',
+    BLOCKED_COMPANY_DOMAINS:
+      'lensa.com,linkedin.com,indeed.com,greenhouse.io,workday.com,lever.co,smartrecruiters.com,breezy.hr,ashbyhq.com,wellfound.com',
+    EMAIL_SUBJECT_TEMPLATE: DEFAULT_SUBJECT_TEMPLATE,
+    INTRO_TEMPLATE: DEFAULT_INTRO_TEMPLATE,
+  };
+
+  Object.keys(defaults).forEach(function (key) {
+    if (!existing[key]) {
+      properties.setProperty(key, defaults[key]);
+    }
+  });
+
+  if (!existing[OUTREACH_STATE_KEY]) {
+    properties.setProperty(OUTREACH_STATE_KEY, '{}');
+  }
+
+  return 'Setup complete. Update Script Properties, run previewRecruiterContacts(), then installDailyTrigger().';
+}
+
+function previewRecruiterContacts() {
+  const config = getConfig_();
+  const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: true });
+  const preview = {
+    deliveryMode: config.deliveryMode,
+    domainCount: config.targetDomains.length,
+    readyCount: result.ready.length,
+    skippedCount: result.skipped.length,
+    ready: result.ready.map(summarizeContact_),
+    skipped: result.skipped,
+  };
+
+  Logger.log(JSON.stringify(preview, null, 2));
+  return JSON.stringify(preview, null, 2);
+}
+
+function previewRecruiterThreads() {
+  return previewRecruiterContacts();
+}
+
+function runRecruiterOutreach() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    throw new Error('Another outreach run is already in progress.');
+  }
+
+  try {
+    const config = getConfig_();
+    const result = collectRecruiterContacts_(config, { verifyMissing: true, preview: false });
+    const resumeBlob = DriveApp.getFileById(config.resumeFileId).getBlob();
+    const labels = {
+      drafted: GmailApp.getUserLabelByName(LABEL_NAMES.drafted),
+      sent: GmailApp.getUserLabelByName(LABEL_NAMES.sent),
+    };
+    const state = loadOutreachState_();
+    const processed = [];
+
+    result.ready.slice(0, config.maxContactsPerRun).forEach(function (contact) {
+      const subject = buildSubject_(config, contact);
+      const body = buildOutreachBody_(config, contact);
+      const options = {
+        attachments: [resumeBlob.copyBlob()],
+        htmlBody: plainTextToHtml_(body),
+        name: config.fullName,
+      };
+
+      if (config.deliveryMode === 'send') {
+        GmailApp.sendEmail(contact.email, subject, body, options);
+      } else {
+        const draft = GmailApp.createDraft(contact.email, subject, body, options);
+        draft.getMessage().getThread().addLabel(labels.drafted);
+      }
+
+      if (config.deliveryMode === 'send') {
+        const threads = GmailApp.search('in:sent to:' + contact.email, 0, 1);
+        if (threads.length) {
+          threads[0].addLabel(labels.sent);
+        }
+      }
+
+      state[contact.email] = {
+        status: config.deliveryMode,
+        companyDomain: contact.companyDomain,
+        companyName: contact.companyName,
+        position: contact.position || '',
+        verificationStatus: contact.verificationStatus || '',
+        updatedAt: new Date().toISOString(),
+      };
+
+      processed.push({
+        action: config.deliveryMode,
+        email: contact.email,
+        fullName: contact.fullName,
+        companyName: contact.companyName,
+        position: contact.position,
+        verificationStatus: contact.verificationStatus,
+        confidence: contact.confidence,
+      });
+    });
+
+    saveOutreachState_(state);
+
+    const summary = {
+      deliveryMode: config.deliveryMode,
+      processedCount: processed.length,
+      skippedCount: result.skipped.length,
+      processed: processed,
+      skipped: result.skipped,
+    };
+
+    Logger.log(JSON.stringify(summary, null, 2));
+    return JSON.stringify(summary, null, 2);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function installDailyTrigger() {
+  removeRecruiterOutreachTriggers();
+  ScriptApp.newTrigger('runRecruiterOutreach').timeBased().everyDays(1).create();
+  return 'Daily recruiter outreach trigger installed.';
+}
+
+function installHourlyTrigger() {
+  removeRecruiterOutreachTriggers();
+  ScriptApp.newTrigger('runRecruiterOutreach').timeBased().everyHours(1).create();
+  return 'Hourly recruiter outreach trigger installed.';
+}
+
+function removeRecruiterOutreachTriggers() {
+  ScriptApp.getProjectTriggers().forEach(function (trigger) {
+    if (trigger.getHandlerFunction() === 'runRecruiterOutreach') {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+  return 'Recruiter outreach triggers removed.';
+}
+
+function clearOutreachState() {
+  PropertiesService.getScriptProperties().setProperty(OUTREACH_STATE_KEY, '{}');
+  return 'Outreach state cleared.';
+}
+
+function collectRecruiterContacts_(config, options) {
+  const state = loadOutreachState_();
+  const ready = [];
+  const skipped = [];
+  const seenEmails = {};
+
+  config.targetDomains.forEach(function (domain) {
+    if (config.blockedCompanyDomains.indexOf(domain) !== -1) {
+      skipped.push({ companyDomain: domain, reason: 'blocked_company_domain' });
+      return;
+    }
+
+    const records = fetchHunterContactsForDomain_(domain, config);
+    records.forEach(function (record) {
+      const normalizedEmail = normalizeEmail_(record.value || record.email || '');
+      const contact = mapHunterRecordToContact_(record, domain);
+      let reason = null;
+
+      if (!normalizedEmail) {
+        reason = 'missing_email';
+      } else if (seenEmails[normalizedEmail]) {
+        reason = 'duplicate_in_results';
+      } else if (state[normalizedEmail]) {
+        reason = 'already_processed';
+      } else if (!passesRoleFilter_(contact, config)) {
+        reason = 'non_recruiting_role';
+      } else if (!passesPreVerificationGate_(contact, config)) {
+        reason = 'below_min_confidence';
+      }
+
+      if (reason) {
+        skipped.push(buildSkipRecord_(contact, reason));
+        return;
+      }
+
+      if (options.verifyMissing) {
+        hydrateVerificationStatus_(contact, config);
+      } else {
+        contact.verificationStatus = normalizeVerificationStatus_(contact.verificationStatus || '');
+      }
+
+      if (!passesVerificationGate_(contact, config)) {
+        skipped.push(buildSkipRecord_(contact, 'verification_rejected'));
+        return;
+      }
+
+      seenEmails[normalizedEmail] = true;
+      ready.push(contact);
+    });
+  });
+
+  return {
+    ready: ready.slice(0, config.maxContactsPerRun),
+    skipped: skipped,
+  };
+}
+
+function fetchHunterContactsForDomain_(domain, config) {
+  const seen = {};
+  const combined = [];
+
+  config.hunterSeniorities.forEach(function (seniority) {
+    const params = {
+      domain: domain,
+      department: config.hunterDepartment,
+      type: config.hunterEmailType,
+      limit: String(config.maxContactsPerDomain),
+    };
+
+    if (seniority) {
+      params.seniority = seniority;
+    }
+
+    const response = fetchHunterJson_('/domain-search', params, config.hunterApiKey);
+    const emails = (((response || {}).data || {}).emails || []).slice(0, config.maxContactsPerDomain);
+
+    emails.forEach(function (emailRecord) {
+      const key = normalizeEmail_(emailRecord.value || emailRecord.email || '');
+      if (!key || seen[key]) {
+        return;
+      }
+
+      seen[key] = true;
+      combined.push(emailRecord);
+    });
+  });
+
+  return combined;
+}
+
+function fetchHunterJson_(path, params, apiKey) {
+  const query = Object.keys(params || {})
+    .filter(function (key) {
+      return params[key] !== null && params[key] !== undefined && String(params[key]).trim() !== '';
+    })
+    .map(function (key) {
+      return encodeURIComponent(key) + '=' + encodeURIComponent(String(params[key]));
+    })
+    .concat('api_key=' + encodeURIComponent(apiKey))
+    .join('&');
+
+  const response = UrlFetchApp.fetch(HUNTER_BASE_URL + path + '?' + query, {
+    method: 'get',
+    muteHttpExceptions: true,
+  });
+  const statusCode = response.getResponseCode();
+  const payload = JSON.parse(response.getContentText() || '{}');
+
+  if (statusCode >= 300) {
+    throw new Error('Hunter API request failed (' + statusCode + '): ' + (payload.errors || payload.error || response.getContentText()));
+  }
+
+  return payload;
+}
+
+function mapHunterRecordToContact_(record, domain) {
+  const verification = record.verification || {};
+  const fullName = normalizeFullName_(record.first_name, record.last_name, record.value || record.email || '');
+
+  return {
+    email: normalizeEmail_(record.value || record.email || ''),
+    firstName: record.first_name || getFirstName_('', record.value || record.email || ''),
+    lastName: record.last_name || '',
+    fullName: fullName,
+    position: record.position || record.position_raw || '',
+    department: record.department || '',
+    seniority: record.seniority || '',
+    type: record.type || '',
+    confidence: Number(record.confidence || 0),
+    companyDomain: normalizeDomain_(domain),
+    companyName: deriveCompanyName_(domain, record),
+    linkedinUrl: record.linkedin || '',
+    verificationStatus: normalizeVerificationStatus_(verification.status || ''),
+    verificationDate: verification.date || '',
+    sourceCount: Array.isArray(record.sources) ? record.sources.length : 0,
+  };
+}
+
+function hydrateVerificationStatus_(contact, config) {
+  if (contact.verificationStatus) {
+    return contact;
+  }
+
+  const response = fetchHunterJson_('/email-verifier', { email: contact.email }, config.hunterApiKey);
+  const data = (response || {}).data || {};
+
+  contact.verificationStatus = normalizeVerificationStatus_(data.status || '');
+  contact.verificationScore = Number(data.score || 0);
+  contact.acceptAll = Boolean(data.accept_all);
+  contact.webmail = Boolean(data.webmail);
+  contact.disposable = Boolean(data.disposable);
+  return contact;
+}
+
+function passesRoleFilter_(contact, config) {
+  const haystack = String(contact.position || '').toLowerCase();
+  if (!haystack) {
+    return false;
+  }
+
+  return config.recruiterPositionKeywords.some(function (keyword) {
+    return haystack.indexOf(keyword) !== -1;
+  });
+}
+
+function passesPreVerificationGate_(contact, config) {
+  if (contact.verificationStatus === 'valid') {
+    return true;
+  }
+
+  return Number(contact.confidence || 0) >= config.minConfidence;
+}
+
+function passesVerificationGate_(contact, config) {
+  const status = normalizeVerificationStatus_(contact.verificationStatus || '');
+
+  if (!status) {
+    return Number(contact.confidence || 0) >= config.minConfidence;
+  }
+
+  if (config.allowedVerificationStatuses.indexOf(status) !== -1) {
+    return true;
+  }
+
+  if (status === 'accept_all') {
+    return (
+      config.allowedVerificationStatuses.indexOf('accept_all') !== -1 &&
+      Number(contact.verificationScore || contact.confidence || 0) >= config.minAcceptAllScore
+    );
+  }
+
+  return false;
+}
+
+function buildSubject_(config, contact) {
+  return renderTemplate_(config.emailSubjectTemplate, {
+    fullName: config.fullName,
+    targetRole: config.targetRole,
+    companyName: contact.companyName,
+    companyDomain: contact.companyDomain,
+    firstName: contact.firstName || 'there',
+  }).trim();
+}
+
+function buildOutreachBody_(config, contact) {
+  const rendered = renderTemplate_(config.introTemplate, {
+    firstName: contact.firstName || 'there',
+    fullName: config.fullName,
+    targetRole: config.targetRole,
+    shortSummary: config.shortSummary,
+    companySuffix: contact.companyName ? ' at ' + contact.companyName : '',
+    companyName: contact.companyName,
+    companyDomain: contact.companyDomain,
+    phoneNumber: config.phoneNumber,
+    contactEmail: config.contactEmail,
+    linkedinUrl: config.linkedinUrl,
+    portfolioUrl: config.portfolioUrl,
+  });
+
+  return normalizeBlankLines_(rendered);
+}
+
+function summarizeContact_(contact) {
+  return {
+    email: contact.email,
+    fullName: contact.fullName,
+    firstName: contact.firstName,
+    companyName: contact.companyName,
+    companyDomain: contact.companyDomain,
+    position: contact.position,
+    department: contact.department,
+    seniority: contact.seniority,
+    type: contact.type,
+    confidence: contact.confidence,
+    verificationStatus: contact.verificationStatus || 'unverified',
+  };
+}
+
+function buildSkipRecord_(contact, reason) {
+  return {
+    email: contact.email || '',
+    fullName: contact.fullName || '',
+    companyName: contact.companyName || '',
+    companyDomain: contact.companyDomain || '',
+    position: contact.position || '',
+    verificationStatus: contact.verificationStatus || '',
+    confidence: contact.confidence || 0,
+    reason: reason,
+  };
+}
+
+function getConfig_() {
+  ensureLabels_();
+
+  const properties = PropertiesService.getScriptProperties().getProperties();
+  const config = {
+    fullName: getRequiredProperty_(properties, 'FULL_NAME'),
+    targetRole: getRequiredProperty_(properties, 'TARGET_ROLE'),
+    shortSummary: getRequiredProperty_(properties, 'SHORT_SUMMARY'),
+    contactEmail: getRequiredProperty_(properties, 'CONTACT_EMAIL'),
+    phoneNumber: properties.PHONE_NUMBER || '',
+    linkedinUrl: properties.LINKEDIN_URL || '',
+    portfolioUrl: properties.PORTFOLIO_URL || '',
+    resumeFileId: getRequiredProperty_(properties, 'RESUME_FILE_ID'),
+    deliveryMode: (properties.DELIVERY_MODE || 'draft').toLowerCase(),
+    hunterApiKey: getRequiredProperty_(properties, 'HUNTER_API_KEY'),
+    targetDomains: parseDomainList_(getRequiredProperty_(properties, 'TARGET_DOMAINS')),
+    hunterDepartment: (properties.HUNTER_DEPARTMENT || 'hr').trim(),
+    hunterEmailType: (properties.HUNTER_EMAIL_TYPE || 'personal').trim(),
+    hunterSeniorities: parseCsv_(properties.HUNTER_SENIORITIES || 'senior,executive'),
+    minConfidence: parsePositiveInt_(properties.MIN_CONFIDENCE || '85', 'MIN_CONFIDENCE'),
+    maxContactsPerDomain: parsePositiveInt_(properties.MAX_CONTACTS_PER_DOMAIN || '10', 'MAX_CONTACTS_PER_DOMAIN'),
+    maxContactsPerRun: parsePositiveInt_(properties.MAX_CONTACTS_PER_RUN || '15', 'MAX_CONTACTS_PER_RUN'),
+    allowedVerificationStatuses: parseCsv_(properties.ALLOWED_VERIFICATION_STATUSES || 'valid').map(normalizeVerificationStatus_),
+    minAcceptAllScore: parsePositiveInt_(properties.MIN_ACCEPT_ALL_SCORE || '90', 'MIN_ACCEPT_ALL_SCORE'),
+    recruiterPositionKeywords: parseCsv_(properties.RECRUITER_POSITION_KEYWORDS || ''),
+    blockedCompanyDomains: parseCsv_(properties.BLOCKED_COMPANY_DOMAINS || '').map(normalizeDomain_),
+    emailSubjectTemplate: decodeScriptPropertyText_(properties.EMAIL_SUBJECT_TEMPLATE || DEFAULT_SUBJECT_TEMPLATE),
+    introTemplate: decodeScriptPropertyText_(properties.INTRO_TEMPLATE || DEFAULT_INTRO_TEMPLATE),
+  };
+
+  validateConfig_(config);
+  return config;
+}
+
+function validateConfig_(config) {
+  if (config.resumeFileId === 'PUT_GOOGLE_DRIVE_FILE_ID_HERE') {
+    throw new Error('Set RESUME_FILE_ID to the Google Drive file ID for your resume.');
+  }
+
+  if (config.hunterApiKey === 'PUT_HUNTER_API_KEY_HERE') {
+    throw new Error('Set HUNTER_API_KEY before running outreach.');
+  }
+
+  if (config.targetDomains.length === 0) {
+    throw new Error('Set TARGET_DOMAINS to one or more company domains.');
+  }
+
+  if (['draft', 'send'].indexOf(config.deliveryMode) === -1) {
+    throw new Error('DELIVERY_MODE must be either "draft" or "send".');
+  }
+}
+
+function ensureLabels_() {
+  Object.keys(LABEL_NAMES).forEach(function (key) {
+    if (!GmailApp.getUserLabelByName(LABEL_NAMES[key])) {
+      GmailApp.createLabel(LABEL_NAMES[key]);
+    }
+  });
+}
+
+function loadOutreachState_() {
+  const raw = PropertiesService.getScriptProperties().getProperty(OUTREACH_STATE_KEY) || '{}';
+  return safeJsonParse_(raw, {});
+}
+
+function saveOutreachState_(state) {
+  PropertiesService.getScriptProperties().setProperty(OUTREACH_STATE_KEY, JSON.stringify(state || {}));
+}
+
+function deriveCompanyName_(domain, record) {
+  const companyName =
+    record.organization ||
+    record.company ||
+    record.company_name ||
+    deriveCompanyFromDomain_(domain);
+  return companyName;
+}
+
+function deriveCompanyFromDomain_(domain) {
+  const normalized = normalizeDomain_(domain);
+  const stem = normalized.split('.')[0] || '';
+  return stem
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map(function (segment) {
+      return segment.charAt(0).toUpperCase() + segment.slice(1);
+    })
+    .join(' ');
+}
+
+function normalizeFullName_(firstName, lastName, email) {
+  const fullName = [firstName || '', lastName || ''].join(' ').trim();
+  return fullName || getFirstName_('', email);
+}
+
+function getFirstName_(name, email) {
+  const candidate = String(name || '')
+    .split(/[\s,]+/)
+    .filter(Boolean)[0];
+
+  if (candidate && /^[A-Za-z][A-Za-z.'-]{0,39}$/.test(candidate)) {
+    return candidate;
+  }
+
+  const emailStem = String(email || '').split('@')[0];
+  const sanitized = emailStem.split(/[._-]/).filter(Boolean)[0] || '';
+
+  if (sanitized) {
+    return sanitized.charAt(0).toUpperCase() + sanitized.slice(1);
+  }
+
+  return 'there';
+}
+
+function normalizeEmail_(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function normalizeDomain_(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\/.*$/, '');
+}
+
+function normalizeVerificationStatus_(value) {
+  const normalized = String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_');
+
+  if (normalized === 'deliverable') {
+    return 'valid';
+  }
+
+  return normalized;
+}
+
+function parseDomainList_(value) {
+  return String(value || '')
+    .split(/[\n,]/)
+    .map(function (item) {
+      return normalizeDomain_(item);
+    })
+    .filter(Boolean);
+}
+
+function renderTemplate_(template, variables) {
+  let rendered = template;
+
+  Object.keys(variables).forEach(function (key) {
+    const value = variables[key] || '';
+    rendered = rendered.replace(new RegExp('{{' + key + '}}', 'g'), value);
+  });
+
+  return rendered;
+}
+
+function normalizeBlankLines_(value) {
+  const lines = String(value)
+    .split('\n')
+    .map(function (line) {
+      return line.replace(/\s+$/, '');
+    });
+  const normalized = [];
+
+  lines.forEach(function (line) {
+    if (line === '' && normalized[normalized.length - 1] === '') {
+      return;
+    }
+
+    normalized.push(line);
+  });
+
+  return normalized.join('\n').trim();
+}
+
+function plainTextToHtml_(value) {
+  return normalizeBlankLines_(value)
+    .split('\n')
+    .map(function (line) {
+      return escapeHtml_(line);
+    })
+    .join('<br>');
+}
+
+function escapeHtml_(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parseCsv_(value) {
+  return String(value || '')
+    .split(',')
+    .map(function (item) {
+      return item.trim();
+    })
+    .filter(Boolean);
+}
+
+function decodeScriptPropertyText_(value) {
+  return String(value || '')
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\t/g, '\t');
+}
+
+function safeJsonParse_(value, fallback) {
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    return fallback;
+  }
+}
+
+function getRequiredProperty_(properties, key) {
+  const value = properties[key];
+  if (!value) {
+    throw new Error('Missing script property: ' + key);
+  }
+
+  return value.trim();
+}
+
+function parsePositiveInt_(value, key) {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(key + ' must be a positive integer.');
+  }
+
+  return parsed;
+}

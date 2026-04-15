@@ -1,0 +1,71 @@
+# Hunter-Based Recruiter Outreach Automation
+
+This Apps Script project replaces the old inbox-reply workflow with an outbound sourcing flow powered by Hunter.
+
+It finds recruiter or talent contacts for the company domains you explicitly provide, filters them, checks deliverability status, and creates Gmail drafts with your resume attached.
+
+## What Changed
+
+- The old workflow replied to inbound emails and could misclassify job boards such as Lensa.
+- The new workflow does not scan your inbox for recruiter messages.
+- It only works from company domains that you list in `TARGET_DOMAINS`.
+- It defaults to `DELIVERY_MODE=draft` so you can review every contact before anything is sent.
+
+## Files
+
+- `Code.gs`: Apps Script logic for Hunter lookup, filtering, verification, and Gmail drafts.
+- `appsscript.json`: Apps Script manifest and OAuth scopes.
+- `SCRIPT_PROPERTIES.template.txt`: Script properties template.
+
+## Setup
+
+1. In Apps Script, replace your current `Code.gs` with [Code.gs](/Users/sainandakishanedimadakala/Sites/recruiter-outreach-hunter/Code.gs).
+2. Replace the manifest with [appsscript.json](/Users/sainandakishanedimadakala/Sites/recruiter-outreach-hunter/appsscript.json).
+3. Update Script Properties using [SCRIPT_PROPERTIES.template.txt](/Users/sainandakishanedimadakala/Sites/recruiter-outreach-hunter/SCRIPT_PROPERTIES.template.txt).
+4. Set `RESUME_FILE_ID` to the Google Drive file ID for your resume.
+5. Set `HUNTER_API_KEY` to your Hunter API key.
+6. Replace `TARGET_DOMAINS` with the company domains you actually want to target.
+7. Run `setupRecruiterOutreach()`.
+8. Run `previewRecruiterContacts()`.
+9. Review the preview results in the Apps Script logs.
+10. Run `runRecruiterOutreach()` only after the preview looks good.
+
+## Recommended Settings
+
+- Keep `DELIVERY_MODE=draft` until you have reviewed several runs.
+- Keep `ALLOWED_VERIFICATION_STATUSES=valid` initially.
+- Only add `accept_all` later if you are comfortable with a higher bounce risk.
+- Start with a short domain list rather than a huge batch.
+
+## Main Properties
+
+- `HUNTER_API_KEY`: Your Hunter API key.
+- `TARGET_DOMAINS`: Comma-separated or newline-separated list of company domains.
+- `HUNTER_DEPARTMENT`: Default `hr`.
+- `HUNTER_EMAIL_TYPE`: Default `personal`.
+- `HUNTER_SENIORITIES`: Default `senior,executive`.
+- `MIN_CONFIDENCE`: Minimum Hunter confidence score before outreach.
+- `ALLOWED_VERIFICATION_STATUSES`: Usually `valid`.
+- `MIN_ACCEPT_ALL_SCORE`: Used only if you allow `accept_all`.
+
+## Important Behavior
+
+- The script stores processed emails in Script Properties to avoid duplicate outreach.
+- `clearOutreachState()` resets that memory if you intentionally want to rerun a domain list.
+- `installDailyTrigger()` is safer than hourly runs because Hunter credits are limited.
+- `installHourlyTrigger()` still exists, but daily is the better default.
+
+## Safer Workflow
+
+1. Add 5 to 10 target domains.
+2. Run `previewRecruiterContacts()`.
+3. Confirm the names, titles, and companies look legitimate.
+4. Run `runRecruiterOutreach()` in draft mode.
+5. Review the drafts in Gmail.
+6. Only then consider changing `DELIVERY_MODE` to `send`.
+
+## Notes
+
+- Hunter Domain Search returns emails found for a domain, including metadata like contact name, role, type, confidence, and verification status.
+- Hunter Email Verifier returns a validity status and score for individual emails.
+- Apps Script uses `UrlFetchApp` for outbound API calls and `GmailApp.createDraft()` for draft creation.
