@@ -30,6 +30,31 @@ It finds recruiter or talent contacts for the company domains you explicitly pro
 9. Review the preview results in the Apps Script logs.
 10. Run `runRecruiterOutreach()` only after the preview looks good.
 
+
+## Local Workflow
+
+This folder is connected to Apps Script through `clasp` and versioned with Git.
+
+To push the latest local script files:
+
+```bash
+cd "/Users/sainandakishanedimadakala/Sites/recruiter-outreach-hunter"
+./scripts/deploy.sh
+```
+
+To commit and push in one step:
+
+```bash
+cd "/Users/sainandakishanedimadakala/Sites/recruiter-outreach-hunter"
+./scripts/deploy.sh "Tighten recruiter title filtering"
+```
+
+The deploy script:
+
+- shows Git status,
+- creates a commit if you pass a message,
+- pushes `Code.gs` and `appsscript.json` to Apps Script using the `owner` clasp account.
+
 ## Recommended Settings
 
 - Keep `DELIVERY_MODE=draft` until you have reviewed several runs.
