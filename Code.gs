@@ -49,7 +49,7 @@ function setupRecruiterOutreach() {
     ALLOWED_VERIFICATION_STATUSES: 'valid',
     MIN_ACCEPT_ALL_SCORE: '90',
     RECRUITER_POSITION_KEYWORDS:
-      'recruiter,recruiting,talent acquisition,talent partner,talent sourcer,sourcer,staffing',
+      'recruiter,recruiting,recruitment,talent acquisition,talent partner,talent sourcer,sourcer,staffing',
     BLOCKED_COMPANY_DOMAINS:
       'lensa.com,linkedin.com,indeed.com,greenhouse.io,workday.com,lever.co,smartrecruiters.com,breezy.hr,ashbyhq.com,wellfound.com',
     EMAIL_SUBJECT_TEMPLATE: DEFAULT_SUBJECT_TEMPLATE,
