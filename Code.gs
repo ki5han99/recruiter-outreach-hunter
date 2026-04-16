@@ -8,8 +8,10 @@ const OUTREACH_STATE_KEY = 'OUTREACH_STATE_JSON';
 const SCHEDULED_TRIGGER_HANDLER = 'runScheduledRecruiterOutreach';
 const SCHEDULED_SEND_TIMEZONE = 'America/New_York';
 const SCHEDULED_SEND_HOUR = 9;
-const DEFAULT_SCHEDULED_SEND_CAP = 10;
+const DEFAULT_SAFE_SEND_CAP = 10;
+const DEFAULT_SCHEDULED_CONTACT_CAP = 15;
 const DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN = 2;
+const SEND_DELAY_MS = 2000;
 
 const DEFAULT_INTRO_TEMPLATE = [
   'Hi {{firstName}},',
@@ -52,7 +54,8 @@ function setupRecruiterOutreach() {
     MAX_CONTACTS_PER_DOMAIN: '10',
     MAX_CONTACTS_PER_RUN: '15',
     MAX_CONTACTS_PER_COMPANY_PER_RUN: String(DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN),
-    SCHEDULED_MAX_CONTACTS_PER_RUN: String(DEFAULT_SCHEDULED_SEND_CAP),
+    MAX_SENDS_PER_RUN: String(DEFAULT_SAFE_SEND_CAP),
+    SCHEDULED_MAX_CONTACTS_PER_RUN: String(DEFAULT_SCHEDULED_CONTACT_CAP),
     ALLOWED_VERIFICATION_STATUSES: 'valid',
     MIN_ACCEPT_ALL_SCORE: '90',
     RECRUITER_POSITION_KEYWORDS:
@@ -80,13 +83,18 @@ function previewRecruiterContacts() {
   const config = getConfig_();
   const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: true });
   const selected = selectContactsForRun_(result.ready, config);
+  const plan = planDelivery_(selected, config);
   const preview = {
     deliveryMode: config.deliveryMode,
     domainCount: config.targetDomains.length,
     availableReadyCount: result.ready.length,
-    readyCount: selected.length,
+    selectedCount: selected.length,
+    remainingDailyQuota: plan.remainingQuota,
+    sendCount: plan.send.length,
+    draftCount: plan.draft.length,
+    send: plan.send.map(summarizeContact_),
+    draft: plan.draft.map(summarizeContact_),
     skippedCount: result.skipped.length,
-    ready: selected.map(summarizeContact_),
     skipped: result.skipped,
   };
 
@@ -155,9 +163,11 @@ function installWeekdayMorningTrigger() {
   });
 
   return (
-    'Weekday 9:00 AM America/New_York scheduled-send triggers installed. Scheduled runs are capped at ' +
-    DEFAULT_SCHEDULED_SEND_CAP +
-    ' contacts per day by default, spread across companies, and only send when DELIVERY_MODE is set to "send".'
+    'Weekday 9:00 AM America/New_York scheduled-send triggers installed. Scheduled runs send up to ' +
+    DEFAULT_SAFE_SEND_CAP +
+    ' emails per day by default, draft overflow up to ' +
+    DEFAULT_SCHEDULED_CONTACT_CAP +
+    ' selected contacts, spread sends across companies, and only send when DELIVERY_MODE is set to "send".'
   );
 }
 
@@ -176,6 +186,7 @@ function removeRecruiterOutreachTriggers() {
 function executeRecruiterOutreach_(config) {
   const result = collectRecruiterContacts_(config, { verifyMissing: true, preview: false });
   const selectedContacts = selectContactsForRun_(result.ready, config);
+  const deliveryPlan = planDelivery_(selectedContacts, config);
   const resumeBlob = DriveApp.getFileById(config.resumeFileId).getBlob();
   const labels = {
     drafted: GmailApp.getUserLabelByName(LABEL_NAMES.drafted),
@@ -184,54 +195,70 @@ function executeRecruiterOutreach_(config) {
   const state = loadOutreachState_();
   const processed = [];
 
-  selectedContacts.forEach(function (contact) {
-    const subject = buildSubject_(config, contact);
-    const body = buildOutreachBody_(config, contact);
-    const options = {
-      attachments: [resumeBlob.copyBlob()],
-      htmlBody: plainTextToHtml_(body),
-      name: config.fullName,
-    };
+  deliveryPlan.send
+    .map(function (contact, index) {
+      return { contact: contact, action: 'send', sendIndex: index };
+    })
+    .concat(
+      deliveryPlan.draft.map(function (contact) {
+        return { contact: contact, action: 'draft', sendIndex: -1 };
+      })
+    )
+    .forEach(function (item) {
+      const contact = item.contact;
+      const action = item.action;
+      const subject = buildSubject_(config, contact);
+      const body = buildOutreachBody_(config, contact);
+      const options = {
+        attachments: [resumeBlob.copyBlob()],
+        htmlBody: plainTextToHtml_(body),
+        name: config.fullName,
+      };
 
-    if (config.deliveryMode === 'send') {
-      GmailApp.sendEmail(contact.email, subject, body, options);
-    } else {
-      const draft = GmailApp.createDraft(contact.email, subject, body, options);
-      draft.getMessage().getThread().addLabel(labels.drafted);
-    }
+      if (action === 'send') {
+        GmailApp.sendEmail(contact.email, subject, body, options);
+        const threads = GmailApp.search('in:sent to:' + contact.email, 0, 1);
+        if (threads.length) {
+          threads[0].addLabel(labels.sent);
+        }
 
-    if (config.deliveryMode === 'send') {
-      const threads = GmailApp.search('in:sent to:' + contact.email, 0, 1);
-      if (threads.length) {
-        threads[0].addLabel(labels.sent);
+        if (item.sendIndex < deliveryPlan.send.length - 1) {
+          Utilities.sleep(SEND_DELAY_MS);
+        }
+      } else {
+        const draft = GmailApp.createDraft(contact.email, subject, body, options);
+        draft.getMessage().getThread().addLabel(labels.drafted);
       }
-    }
 
-    state[contact.email] = {
-      status: config.deliveryMode,
-      companyDomain: contact.companyDomain,
-      companyName: contact.companyName,
-      position: contact.position || '',
-      verificationStatus: contact.verificationStatus || '',
-      updatedAt: new Date().toISOString(),
-    };
+      state[contact.email] = {
+        status: action,
+        companyDomain: contact.companyDomain,
+        companyName: contact.companyName,
+        position: contact.position || '',
+        verificationStatus: contact.verificationStatus || '',
+        updatedAt: new Date().toISOString(),
+      };
 
-    processed.push({
-      action: config.deliveryMode,
-      email: contact.email,
-      fullName: contact.fullName,
-      companyName: contact.companyName,
-      position: contact.position,
-      verificationStatus: contact.verificationStatus,
-      confidence: contact.confidence,
+      processed.push({
+        action: action,
+        email: contact.email,
+        fullName: contact.fullName,
+        companyName: contact.companyName,
+        position: contact.position,
+        verificationStatus: contact.verificationStatus,
+        confidence: contact.confidence,
+      });
     });
-  });
 
   saveOutreachState_(state);
 
   const summary = {
     deliveryMode: config.deliveryMode,
     availableReadyCount: result.ready.length,
+    selectedCount: selectedContacts.length,
+    remainingDailyQuota: deliveryPlan.remainingQuota,
+    sentCount: deliveryPlan.send.length,
+    draftedCount: deliveryPlan.draft.length,
     processedCount: processed.length,
     skippedCount: result.skipped.length,
     processed: processed,
@@ -403,6 +430,24 @@ function selectContactsForRun_(contacts, config) {
   }
 
   return selected;
+}
+
+function planDelivery_(contacts, config) {
+  if (config.deliveryMode !== 'send') {
+    return {
+      send: [],
+      draft: contacts.slice(),
+      remainingQuota: null,
+    };
+  }
+
+  const remainingQuota = MailApp.getRemainingDailyQuota();
+  const sendLimit = Math.min(config.maxSendsPerRun, remainingQuota, contacts.length);
+  return {
+    send: contacts.slice(0, sendLimit),
+    draft: contacts.slice(sendLimit),
+    remainingQuota: remainingQuota,
+  };
 }
 
 function fetchHunterJson_(path, params, apiKey) {
@@ -592,8 +637,9 @@ function getConfig_() {
       properties.MAX_CONTACTS_PER_COMPANY_PER_RUN || String(DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN),
       'MAX_CONTACTS_PER_COMPANY_PER_RUN'
     ),
+    maxSendsPerRun: parsePositiveInt_(properties.MAX_SENDS_PER_RUN || String(DEFAULT_SAFE_SEND_CAP), 'MAX_SENDS_PER_RUN'),
     scheduledMaxContactsPerRun: parsePositiveInt_(
-      properties.SCHEDULED_MAX_CONTACTS_PER_RUN || String(DEFAULT_SCHEDULED_SEND_CAP),
+      properties.SCHEDULED_MAX_CONTACTS_PER_RUN || properties.MAX_CONTACTS_PER_RUN || String(DEFAULT_SCHEDULED_CONTACT_CAP),
       'SCHEDULED_MAX_CONTACTS_PER_RUN'
     ),
     allowedVerificationStatuses: parseCsv_(properties.ALLOWED_VERIFICATION_STATUSES || 'valid').map(normalizeVerificationStatus_),

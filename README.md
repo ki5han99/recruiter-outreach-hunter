@@ -63,7 +63,8 @@ The deploy script:
 - Only add `accept_all` later if you are comfortable with a higher bounce risk.
 - Start with a short domain list rather than a huge batch.
 - The weekday scheduler sends at 9:00 AM `America/New_York` time on Monday through Friday.
-- Scheduled runs default to 10 contacts per day and can be tuned with `SCHEDULED_MAX_CONTACTS_PER_RUN`.
+- Scheduled runs select up to 15 contacts per day by default, auto-send up to 10, and draft the overflow so the batch stays conservative.
+- `MAX_SENDS_PER_RUN` controls the automatic send cap, and `SCHEDULED_MAX_CONTACTS_PER_RUN` controls how many total contacts the weekday run can prepare.
 - Each run spreads outreach across companies using `MAX_CONTACTS_PER_COMPANY_PER_RUN` so you do not hit one company too hard in a single batch.
 
 ## Main Properties
@@ -75,7 +76,8 @@ The deploy script:
 - `HUNTER_SENIORITIES`: Default `senior,executive`.
 - `MIN_CONFIDENCE`: Minimum Hunter confidence score before outreach.
 - `MAX_CONTACTS_PER_COMPANY_PER_RUN`: Limits how many recruiters from one company can be emailed in a single run.
-- `SCHEDULED_MAX_CONTACTS_PER_RUN`: Daily weekday send cap for the automatic schedule.
+- `MAX_SENDS_PER_RUN`: Conservative auto-send cap for any run using `DELIVERY_MODE=send`.
+- `SCHEDULED_MAX_CONTACTS_PER_RUN`: Total contacts the weekday schedule can process before it drafts the overflow.
 - `ALLOWED_VERIFICATION_STATUSES`: Usually `valid`.
 - `MIN_ACCEPT_ALL_SCORE`: Used only if you allow `accept_all`.
 
@@ -87,7 +89,10 @@ The deploy script:
 - `installHourlyTrigger()` still exists, but daily is the better default.
 - `installWeekdayMorningTrigger()` installs Monday-Friday morning triggers for automatic sending.
 - Scheduled runs only send when `DELIVERY_MODE=send`; otherwise they log and exit without emailing anyone.
-- Scheduled runs use the same recruiter filters as previews, but they spread sends across companies and respect the daily cap before sending.
+- When `DELIVERY_MODE=send`, the script sends only the first `MAX_SENDS_PER_RUN` contacts and places the remaining selected contacts into Gmail drafts.
+- Automatic sends are paced with a short delay between emails to avoid bursty delivery.
+- Auto-send batches are also capped by the script's remaining daily mail quota before any emails are sent.
+- Scheduled runs use the same recruiter filters as previews, but they spread sends across companies and respect the send cap before sending.
 
 ## Safer Workflow
 
