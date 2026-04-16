@@ -29,6 +29,7 @@ It finds recruiter or talent contacts for the company domains you explicitly pro
 8. Run `previewRecruiterContacts()`.
 9. Review the preview results in the Apps Script logs.
 10. Run `runRecruiterOutreach()` only after the preview looks good.
+11. When you are ready for automatic weekday sending, set `DELIVERY_MODE=send` and run `installWeekdayMorningTrigger()`.
 
 
 ## Local Workflow
@@ -61,6 +62,8 @@ The deploy script:
 - Keep `ALLOWED_VERIFICATION_STATUSES=valid` initially.
 - Only add `accept_all` later if you are comfortable with a higher bounce risk.
 - Start with a short domain list rather than a huge batch.
+- The weekday scheduler sends at 9:00 AM `America/New_York` time on Monday through Friday.
+- Scheduled runs are capped at 5 contacts per day to reduce spam risk.
 
 ## Main Properties
 
@@ -79,6 +82,8 @@ The deploy script:
 - `clearOutreachState()` resets that memory if you intentionally want to rerun a domain list.
 - `installDailyTrigger()` is safer than hourly runs because Hunter credits are limited.
 - `installHourlyTrigger()` still exists, but daily is the better default.
+- `installWeekdayMorningTrigger()` installs Monday-Friday morning triggers for automatic sending.
+- Scheduled runs only send when `DELIVERY_MODE=send`; otherwise they log and exit without emailing anyone.
 
 ## Safer Workflow
 

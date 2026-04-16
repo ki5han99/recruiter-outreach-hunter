@@ -5,6 +5,10 @@ const LABEL_NAMES = {
 
 const HUNTER_BASE_URL = 'https://api.hunter.io/v2';
 const OUTREACH_STATE_KEY = 'OUTREACH_STATE_JSON';
+const SCHEDULED_TRIGGER_HANDLER = 'runScheduledRecruiterOutreach';
+const SCHEDULED_SEND_TIMEZONE = 'America/New_York';
+const SCHEDULED_SEND_HOUR = 9;
+const SCHEDULED_SEND_CAP = 5;
 
 const DEFAULT_INTRO_TEMPLATE = [
   'Hi {{firstName}},',
@@ -66,7 +70,7 @@ function setupRecruiterOutreach() {
     properties.setProperty(OUTREACH_STATE_KEY, '{}');
   }
 
-  return 'Setup complete. Update Script Properties, run previewRecruiterContacts(), then installDailyTrigger().';
+  return 'Setup complete. Update Script Properties, run previewRecruiterContacts(), then installWeekdayMorningTrigger() when ready.';
 }
 
 function previewRecruiterContacts() {
@@ -90,80 +94,27 @@ function previewRecruiterThreads() {
 }
 
 function runRecruiterOutreach() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(30000)) {
-    throw new Error('Another outreach run is already in progress.');
-  }
+  return withOutreachLock_(function () {
+    return executeRecruiterOutreach_(getConfig_());
+  });
+}
 
-  try {
+function runScheduledRecruiterOutreach() {
+  return withOutreachLock_(function () {
     const config = getConfig_();
-    const result = collectRecruiterContacts_(config, { verifyMissing: true, preview: false });
-    const resumeBlob = DriveApp.getFileById(config.resumeFileId).getBlob();
-    const labels = {
-      drafted: GmailApp.getUserLabelByName(LABEL_NAMES.drafted),
-      sent: GmailApp.getUserLabelByName(LABEL_NAMES.sent),
-    };
-    const state = loadOutreachState_();
-    const processed = [];
 
-    result.ready.slice(0, config.maxContactsPerRun).forEach(function (contact) {
-      const subject = buildSubject_(config, contact);
-      const body = buildOutreachBody_(config, contact);
-      const options = {
-        attachments: [resumeBlob.copyBlob()],
-        htmlBody: plainTextToHtml_(body),
-        name: config.fullName,
-      };
+    if (config.deliveryMode !== 'send') {
+      const message = 'Scheduled outreach skipped because DELIVERY_MODE is not set to "send".';
+      Logger.log(message);
+      return message;
+    }
 
-      if (config.deliveryMode === 'send') {
-        GmailApp.sendEmail(contact.email, subject, body, options);
-      } else {
-        const draft = GmailApp.createDraft(contact.email, subject, body, options);
-        draft.getMessage().getThread().addLabel(labels.drafted);
-      }
+    const scheduledConfig = copyConfig_(config);
+    scheduledConfig.deliveryMode = 'send';
+    scheduledConfig.maxContactsPerRun = Math.min(config.maxContactsPerRun, SCHEDULED_SEND_CAP);
 
-      if (config.deliveryMode === 'send') {
-        const threads = GmailApp.search('in:sent to:' + contact.email, 0, 1);
-        if (threads.length) {
-          threads[0].addLabel(labels.sent);
-        }
-      }
-
-      state[contact.email] = {
-        status: config.deliveryMode,
-        companyDomain: contact.companyDomain,
-        companyName: contact.companyName,
-        position: contact.position || '',
-        verificationStatus: contact.verificationStatus || '',
-        updatedAt: new Date().toISOString(),
-      };
-
-      processed.push({
-        action: config.deliveryMode,
-        email: contact.email,
-        fullName: contact.fullName,
-        companyName: contact.companyName,
-        position: contact.position,
-        verificationStatus: contact.verificationStatus,
-        confidence: contact.confidence,
-      });
-    });
-
-    saveOutreachState_(state);
-
-    const summary = {
-      deliveryMode: config.deliveryMode,
-      processedCount: processed.length,
-      skippedCount: result.skipped.length,
-      processed: processed,
-      skipped: result.skipped,
-    };
-
-    Logger.log(JSON.stringify(summary, null, 2));
-    return JSON.stringify(summary, null, 2);
-  } finally {
-    lock.releaseLock();
-  }
+    return executeRecruiterOutreach_(scheduledConfig);
+  });
 }
 
 function installDailyTrigger() {
@@ -178,13 +129,123 @@ function installHourlyTrigger() {
   return 'Hourly recruiter outreach trigger installed.';
 }
 
+function installWeekdayMorningTrigger() {
+  const weekdays = [
+    ScriptApp.WeekDay.MONDAY,
+    ScriptApp.WeekDay.TUESDAY,
+    ScriptApp.WeekDay.WEDNESDAY,
+    ScriptApp.WeekDay.THURSDAY,
+    ScriptApp.WeekDay.FRIDAY,
+  ];
+
+  removeRecruiterOutreachTriggers();
+  weekdays.forEach(function (weekday) {
+    ScriptApp.newTrigger(SCHEDULED_TRIGGER_HANDLER)
+      .timeBased()
+      .inTimezone(SCHEDULED_SEND_TIMEZONE)
+      .onWeekDay(weekday)
+      .atHour(SCHEDULED_SEND_HOUR)
+      .nearMinute(0)
+      .create();
+  });
+
+  return 'Weekday 9:00 AM America/New_York scheduled-send triggers installed. Scheduled runs are capped at 5 contacts per day and only send when DELIVERY_MODE is set to "send".';
+}
+
 function removeRecruiterOutreachTriggers() {
   ScriptApp.getProjectTriggers().forEach(function (trigger) {
-    if (trigger.getHandlerFunction() === 'runRecruiterOutreach') {
+    if (
+      trigger.getHandlerFunction() === 'runRecruiterOutreach' ||
+      trigger.getHandlerFunction() === SCHEDULED_TRIGGER_HANDLER
+    ) {
       ScriptApp.deleteTrigger(trigger);
     }
   });
   return 'Recruiter outreach triggers removed.';
+}
+
+function executeRecruiterOutreach_(config) {
+  const result = collectRecruiterContacts_(config, { verifyMissing: true, preview: false });
+  const resumeBlob = DriveApp.getFileById(config.resumeFileId).getBlob();
+  const labels = {
+    drafted: GmailApp.getUserLabelByName(LABEL_NAMES.drafted),
+    sent: GmailApp.getUserLabelByName(LABEL_NAMES.sent),
+  };
+  const state = loadOutreachState_();
+  const processed = [];
+
+  result.ready.slice(0, config.maxContactsPerRun).forEach(function (contact) {
+    const subject = buildSubject_(config, contact);
+    const body = buildOutreachBody_(config, contact);
+    const options = {
+      attachments: [resumeBlob.copyBlob()],
+      htmlBody: plainTextToHtml_(body),
+      name: config.fullName,
+    };
+
+    if (config.deliveryMode === 'send') {
+      GmailApp.sendEmail(contact.email, subject, body, options);
+    } else {
+      const draft = GmailApp.createDraft(contact.email, subject, body, options);
+      draft.getMessage().getThread().addLabel(labels.drafted);
+    }
+
+    if (config.deliveryMode === 'send') {
+      const threads = GmailApp.search('in:sent to:' + contact.email, 0, 1);
+      if (threads.length) {
+        threads[0].addLabel(labels.sent);
+      }
+    }
+
+    state[contact.email] = {
+      status: config.deliveryMode,
+      companyDomain: contact.companyDomain,
+      companyName: contact.companyName,
+      position: contact.position || '',
+      verificationStatus: contact.verificationStatus || '',
+      updatedAt: new Date().toISOString(),
+    };
+
+    processed.push({
+      action: config.deliveryMode,
+      email: contact.email,
+      fullName: contact.fullName,
+      companyName: contact.companyName,
+      position: contact.position,
+      verificationStatus: contact.verificationStatus,
+      confidence: contact.confidence,
+    });
+  });
+
+  saveOutreachState_(state);
+
+  const summary = {
+    deliveryMode: config.deliveryMode,
+    processedCount: processed.length,
+    skippedCount: result.skipped.length,
+    processed: processed,
+    skipped: result.skipped,
+  };
+
+  Logger.log(JSON.stringify(summary, null, 2));
+  return JSON.stringify(summary, null, 2);
+}
+
+function withOutreachLock_(callback) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    throw new Error('Another outreach run is already in progress.');
+  }
+
+  try {
+    return callback();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function copyConfig_(config) {
+  return JSON.parse(JSON.stringify(config));
 }
 
 function clearOutreachState() {
