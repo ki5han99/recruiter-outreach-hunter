@@ -8,7 +8,8 @@ const OUTREACH_STATE_KEY = 'OUTREACH_STATE_JSON';
 const SCHEDULED_TRIGGER_HANDLER = 'runScheduledRecruiterOutreach';
 const SCHEDULED_SEND_TIMEZONE = 'America/New_York';
 const SCHEDULED_SEND_HOUR = 9;
-const SCHEDULED_SEND_CAP = 5;
+const DEFAULT_SCHEDULED_SEND_CAP = 10;
+const DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN = 2;
 
 const DEFAULT_INTRO_TEMPLATE = [
   'Hi {{firstName}},',
@@ -50,6 +51,8 @@ function setupRecruiterOutreach() {
     MIN_CONFIDENCE: '85',
     MAX_CONTACTS_PER_DOMAIN: '10',
     MAX_CONTACTS_PER_RUN: '15',
+    MAX_CONTACTS_PER_COMPANY_PER_RUN: String(DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN),
+    SCHEDULED_MAX_CONTACTS_PER_RUN: String(DEFAULT_SCHEDULED_SEND_CAP),
     ALLOWED_VERIFICATION_STATUSES: 'valid',
     MIN_ACCEPT_ALL_SCORE: '90',
     RECRUITER_POSITION_KEYWORDS:
@@ -76,12 +79,14 @@ function setupRecruiterOutreach() {
 function previewRecruiterContacts() {
   const config = getConfig_();
   const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: true });
+  const selected = selectContactsForRun_(result.ready, config);
   const preview = {
     deliveryMode: config.deliveryMode,
     domainCount: config.targetDomains.length,
-    readyCount: result.ready.length,
+    availableReadyCount: result.ready.length,
+    readyCount: selected.length,
     skippedCount: result.skipped.length,
-    ready: result.ready.map(summarizeContact_),
+    ready: selected.map(summarizeContact_),
     skipped: result.skipped,
   };
 
@@ -111,7 +116,7 @@ function runScheduledRecruiterOutreach() {
 
     const scheduledConfig = copyConfig_(config);
     scheduledConfig.deliveryMode = 'send';
-    scheduledConfig.maxContactsPerRun = Math.min(config.maxContactsPerRun, SCHEDULED_SEND_CAP);
+    scheduledConfig.maxContactsPerRun = Math.min(config.maxContactsPerRun, config.scheduledMaxContactsPerRun);
 
     return executeRecruiterOutreach_(scheduledConfig);
   });
@@ -149,7 +154,11 @@ function installWeekdayMorningTrigger() {
       .create();
   });
 
-  return 'Weekday 9:00 AM America/New_York scheduled-send triggers installed. Scheduled runs are capped at 5 contacts per day and only send when DELIVERY_MODE is set to "send".';
+  return (
+    'Weekday 9:00 AM America/New_York scheduled-send triggers installed. Scheduled runs are capped at ' +
+    DEFAULT_SCHEDULED_SEND_CAP +
+    ' contacts per day by default, spread across companies, and only send when DELIVERY_MODE is set to "send".'
+  );
 }
 
 function removeRecruiterOutreachTriggers() {
@@ -166,6 +175,7 @@ function removeRecruiterOutreachTriggers() {
 
 function executeRecruiterOutreach_(config) {
   const result = collectRecruiterContacts_(config, { verifyMissing: true, preview: false });
+  const selectedContacts = selectContactsForRun_(result.ready, config);
   const resumeBlob = DriveApp.getFileById(config.resumeFileId).getBlob();
   const labels = {
     drafted: GmailApp.getUserLabelByName(LABEL_NAMES.drafted),
@@ -174,7 +184,7 @@ function executeRecruiterOutreach_(config) {
   const state = loadOutreachState_();
   const processed = [];
 
-  result.ready.slice(0, config.maxContactsPerRun).forEach(function (contact) {
+  selectedContacts.forEach(function (contact) {
     const subject = buildSubject_(config, contact);
     const body = buildOutreachBody_(config, contact);
     const options = {
@@ -221,6 +231,7 @@ function executeRecruiterOutreach_(config) {
 
   const summary = {
     deliveryMode: config.deliveryMode,
+    availableReadyCount: result.ready.length,
     processedCount: processed.length,
     skippedCount: result.skipped.length,
     processed: processed,
@@ -313,8 +324,9 @@ function collectRecruiterContacts_(config, options) {
 function fetchHunterContactsForDomain_(domain, config) {
   const seen = {};
   const combined = [];
+  const seniorityFilters = config.hunterSeniorities.length ? config.hunterSeniorities.slice() : [''];
 
-  config.hunterSeniorities.forEach(function (seniority) {
+  function mergeContactsForSeniority_(seniority) {
     const params = {
       domain: domain,
       department: config.hunterDepartment,
@@ -338,9 +350,59 @@ function fetchHunterContactsForDomain_(domain, config) {
       seen[key] = true;
       combined.push(emailRecord);
     });
+  }
+
+  seniorityFilters.forEach(function (seniority) {
+    mergeContactsForSeniority_(seniority);
   });
 
+  if (config.hunterSeniorities.length && combined.length < config.maxContactsPerDomain) {
+    mergeContactsForSeniority_('');
+  }
+
   return combined;
+}
+
+function selectContactsForRun_(contacts, config) {
+  const grouped = {};
+  const companyOrder = [];
+  const perCompanyCount = {};
+  const selected = [];
+
+  contacts.forEach(function (contact) {
+    const key = contact.companyDomain || 'unknown';
+    if (!grouped[key]) {
+      grouped[key] = [];
+      companyOrder.push(key);
+    }
+
+    grouped[key].push(contact);
+  });
+
+  while (selected.length < config.maxContactsPerRun) {
+    let addedThisRound = false;
+
+    companyOrder.forEach(function (companyDomain) {
+      const queue = grouped[companyDomain];
+      if (!queue || !queue.length || selected.length >= config.maxContactsPerRun) {
+        return;
+      }
+
+      if ((perCompanyCount[companyDomain] || 0) >= config.maxContactsPerCompanyPerRun) {
+        return;
+      }
+
+      selected.push(queue.shift());
+      perCompanyCount[companyDomain] = (perCompanyCount[companyDomain] || 0) + 1;
+      addedThisRound = true;
+    });
+
+    if (!addedThisRound) {
+      break;
+    }
+  }
+
+  return selected;
 }
 
 function fetchHunterJson_(path, params, apiKey) {
@@ -526,6 +588,14 @@ function getConfig_() {
     minConfidence: parsePositiveInt_(properties.MIN_CONFIDENCE || '85', 'MIN_CONFIDENCE'),
     maxContactsPerDomain: parsePositiveInt_(properties.MAX_CONTACTS_PER_DOMAIN || '10', 'MAX_CONTACTS_PER_DOMAIN'),
     maxContactsPerRun: parsePositiveInt_(properties.MAX_CONTACTS_PER_RUN || '15', 'MAX_CONTACTS_PER_RUN'),
+    maxContactsPerCompanyPerRun: parsePositiveInt_(
+      properties.MAX_CONTACTS_PER_COMPANY_PER_RUN || String(DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN),
+      'MAX_CONTACTS_PER_COMPANY_PER_RUN'
+    ),
+    scheduledMaxContactsPerRun: parsePositiveInt_(
+      properties.SCHEDULED_MAX_CONTACTS_PER_RUN || String(DEFAULT_SCHEDULED_SEND_CAP),
+      'SCHEDULED_MAX_CONTACTS_PER_RUN'
+    ),
     allowedVerificationStatuses: parseCsv_(properties.ALLOWED_VERIFICATION_STATUSES || 'valid').map(normalizeVerificationStatus_),
     minAcceptAllScore: parsePositiveInt_(properties.MIN_ACCEPT_ALL_SCORE || '90', 'MIN_ACCEPT_ALL_SCORE'),
     recruiterPositionKeywords: parseCsv_(properties.RECRUITER_POSITION_KEYWORDS || ''),

@@ -2,7 +2,7 @@
 
 This Apps Script project replaces the old inbox-reply workflow with an outbound sourcing flow powered by Hunter.
 
-It finds recruiter or talent contacts for the company domains you explicitly provide, filters them, checks deliverability status, and creates Gmail drafts with your resume attached.
+It finds recruiter or talent contacts for the company domains you explicitly provide, filters them, checks deliverability status, and creates Gmail drafts with your resume attached. When the seniority-filtered Hunter search is too sparse, it tops up with a general recruiter search for the same domain so the automation can keep finding legitimate contacts.
 
 ## What Changed
 
@@ -63,7 +63,8 @@ The deploy script:
 - Only add `accept_all` later if you are comfortable with a higher bounce risk.
 - Start with a short domain list rather than a huge batch.
 - The weekday scheduler sends at 9:00 AM `America/New_York` time on Monday through Friday.
-- Scheduled runs are capped at 5 contacts per day to reduce spam risk.
+- Scheduled runs default to 10 contacts per day and can be tuned with `SCHEDULED_MAX_CONTACTS_PER_RUN`.
+- Each run spreads outreach across companies using `MAX_CONTACTS_PER_COMPANY_PER_RUN` so you do not hit one company too hard in a single batch.
 
 ## Main Properties
 
@@ -73,6 +74,8 @@ The deploy script:
 - `HUNTER_EMAIL_TYPE`: Default `personal`.
 - `HUNTER_SENIORITIES`: Default `senior,executive`.
 - `MIN_CONFIDENCE`: Minimum Hunter confidence score before outreach.
+- `MAX_CONTACTS_PER_COMPANY_PER_RUN`: Limits how many recruiters from one company can be emailed in a single run.
+- `SCHEDULED_MAX_CONTACTS_PER_RUN`: Daily weekday send cap for the automatic schedule.
 - `ALLOWED_VERIFICATION_STATUSES`: Usually `valid`.
 - `MIN_ACCEPT_ALL_SCORE`: Used only if you allow `accept_all`.
 
@@ -84,6 +87,7 @@ The deploy script:
 - `installHourlyTrigger()` still exists, but daily is the better default.
 - `installWeekdayMorningTrigger()` installs Monday-Friday morning triggers for automatic sending.
 - Scheduled runs only send when `DELIVERY_MODE=send`; otherwise they log and exit without emailing anyone.
+- Scheduled runs use the same recruiter filters as previews, but they spread sends across companies and respect the daily cap before sending.
 
 ## Safer Workflow
 
@@ -92,7 +96,8 @@ The deploy script:
 3. Confirm the names, titles, and companies look legitimate.
 4. Run `runRecruiterOutreach()` in draft mode.
 5. Review the drafts in Gmail.
-6. Only then consider changing `DELIVERY_MODE` to `send`.
+6. Set `DELIVERY_MODE=send` only after the drafts look right.
+7. Install `installWeekdayMorningTrigger()` when you are ready for automatic weekday sending.
 
 ## Notes
 
