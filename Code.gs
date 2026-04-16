@@ -5,6 +5,7 @@ const LABEL_NAMES = {
 
 const HUNTER_BASE_URL = 'https://api.hunter.io/v2';
 const OUTREACH_STATE_KEY = 'OUTREACH_STATE_JSON';
+const COMPANY_CURSOR_KEY = 'OUTREACH_COMPANY_CURSOR';
 const SCHEDULED_TRIGGER_HANDLER = 'runScheduledRecruiterOutreach';
 const SCHEDULED_SEND_TIMEZONE = 'America/New_York';
 const SCHEDULED_SEND_HOUR = 9;
@@ -87,7 +88,8 @@ function setupRecruiterOutreach() {
 function previewRecruiterContacts() {
   const config = getConfig_();
   const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: true });
-  const selected = selectContactsForRun_(result.ready, config);
+  const selection = selectContactsForRun_(result.ready, config, { advanceCursor: false });
+  const selected = selection.contacts;
   const plan = planDelivery_(selected, config);
   const preview = {
     deliveryMode: config.deliveryMode,
@@ -190,7 +192,8 @@ function removeRecruiterOutreachTriggers() {
 
 function executeRecruiterOutreach_(config) {
   const result = collectRecruiterContacts_(config, { verifyMissing: true, preview: false });
-  const selectedContacts = selectContactsForRun_(result.ready, config);
+  const selection = selectContactsForRun_(result.ready, config, { advanceCursor: true });
+  const selectedContacts = selection.contacts;
   const deliveryPlan = planDelivery_(selectedContacts, config);
   const resumeBlob = DriveApp.getFileById(config.resumeFileId).getBlob();
   const labels = {
@@ -292,8 +295,10 @@ function copyConfig_(config) {
 }
 
 function clearOutreachState() {
-  PropertiesService.getScriptProperties().setProperty(OUTREACH_STATE_KEY, '{}');
-  return 'Outreach state cleared.';
+  const properties = PropertiesService.getScriptProperties();
+  properties.setProperty(OUTREACH_STATE_KEY, '{}');
+  properties.deleteProperty(COMPANY_CURSOR_KEY);
+  return 'Outreach state and company rotation cleared.';
 }
 
 function collectRecruiterContacts_(config, options) {
@@ -403,11 +408,12 @@ function fetchHunterContactsForDomain_(domain, config) {
   return combined;
 }
 
-function selectContactsForRun_(contacts, config) {
+function selectContactsForRun_(contacts, config, options) {
   const grouped = {};
   const companyOrder = [];
   const perCompanyCount = {};
   const selected = [];
+  const selectionOptions = options || {};
 
   contacts.forEach(function (contact) {
     const key = contact.companyDomain || 'unknown';
@@ -427,10 +433,13 @@ function selectContactsForRun_(contacts, config) {
     grouped[key][targetType].push(contact);
   });
 
+  const companyCursor = loadCompanyCursor_();
+  const rotatedCompanyOrder = rotateList_(companyOrder, companyCursor);
+
   while (selected.length < config.maxContactsPerRun) {
     let addedThisRound = false;
 
-    companyOrder.forEach(function (companyDomain) {
+    rotatedCompanyOrder.forEach(function (companyDomain) {
       const buckets = grouped[companyDomain];
       if (!buckets || selected.length >= config.maxContactsPerRun) {
         return;
@@ -466,7 +475,30 @@ function selectContactsForRun_(contacts, config) {
     }
   }
 
-  return selected;
+  if (selectionOptions.advanceCursor && companyOrder.length) {
+    saveCompanyCursor_(companyCursor + countSelectedCompanies_(selected));
+  }
+
+  return {
+    contacts: selected,
+    companyCursor: companyCursor,
+    rotatedCompanyOrder: rotatedCompanyOrder,
+  };
+}
+
+function countSelectedCompanies_(contacts) {
+  const seen = {};
+  let count = 0;
+
+  (contacts || []).forEach(function (contact) {
+    const key = contact.companyDomain || 'unknown';
+    if (!seen[key]) {
+      seen[key] = true;
+      count += 1;
+    }
+  });
+
+  return count;
 }
 
 function planDelivery_(contacts, config) {
@@ -913,6 +945,31 @@ function decodeScriptPropertyText_(value) {
     .replace(/\\r\\n/g, '\n')
     .replace(/\\n/g, '\n')
     .replace(/\\t/g, '\t');
+}
+
+function loadCompanyCursor_() {
+  const raw = PropertiesService.getScriptProperties().getProperty(COMPANY_CURSOR_KEY) || '0';
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    return 0;
+  }
+
+  return parsed;
+}
+
+function saveCompanyCursor_(value) {
+  const normalized = Math.max(0, Number(value) || 0);
+  PropertiesService.getScriptProperties().setProperty(COMPANY_CURSOR_KEY, String(normalized));
+}
+
+function rotateList_(items, startIndex) {
+  const list = (items || []).slice();
+  if (!list.length) {
+    return list;
+  }
+
+  const offset = ((startIndex % list.length) + list.length) % list.length;
+  return list.slice(offset).concat(list.slice(0, offset));
 }
 
 function safeJsonParse_(value, fallback) {
