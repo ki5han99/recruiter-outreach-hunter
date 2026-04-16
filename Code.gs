@@ -46,7 +46,7 @@ function setupRecruiterOutreach() {
     RESUME_FILE_ID: 'PUT_GOOGLE_DRIVE_FILE_ID_HERE',
     DELIVERY_MODE: 'draft',
     HUNTER_API_KEY: 'PUT_HUNTER_API_KEY_HERE',
-    TARGET_DOMAINS: 'stripe.com,databricks.com,snowflake.com',
+    TARGET_DOMAINS: 'microsoft.com,meta.com,fanduel.com,google.com,insightglobal.com,walmart.com,motionrecruitment.com',
     HUNTER_DEPARTMENTS: 'hr',
     HUNTER_EMAIL_TYPE: 'personal',
     HUNTER_SENIORITIES: 'senior,executive',
@@ -350,7 +350,7 @@ function collectRecruiterContacts_(config, options) {
   });
 
   return {
-    ready: ready.slice(0, config.maxContactsPerRun),
+    ready: ready,
     skipped: skipped,
   };
 }
