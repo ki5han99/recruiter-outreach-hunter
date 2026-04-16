@@ -98,7 +98,7 @@ function previewRecruiterContacts() {
     availableReadyCount: result.ready.length,
     selectedCount: selected.length,
     remainingDailyQuota: plan.remainingQuota,
-    hunterSearchesAvailable: getHunterSearchesAvailable_(hunterAccount),
+    hunterSearchesRemaining: getHunterSearchesRemaining_(hunterAccount),
     hunterResetDate: hunterAccount ? hunterAccount.reset_date || '' : '',
     sendCount: plan.send.length,
     draftCount: plan.draft.length,
@@ -269,7 +269,7 @@ function executeRecruiterOutreach_(config) {
     availableReadyCount: result.ready.length,
     selectedCount: selectedContacts.length,
     remainingDailyQuota: deliveryPlan.remainingQuota,
-    hunterSearchesAvailable: getHunterSearchesAvailable_(hunterAccount),
+    hunterSearchesRemaining: getHunterSearchesRemaining_(hunterAccount),
     hunterResetDate: hunterAccount ? hunterAccount.reset_date || '' : '',
     sentCount: deliveryPlan.send.length,
     draftedCount: deliveryPlan.draft.length,
@@ -306,7 +306,9 @@ function previewHunterAccountUsage() {
   const summary = {
     planName: account ? account.plan_name || '' : '',
     resetDate: account ? account.reset_date || '' : '',
-    searchesAvailable: getHunterSearchesAvailable_(account),
+    searchesUsed: getHunterSearchesUsed_(account),
+    searchesLimit: getHunterSearchesLimit_(account),
+    searchesRemaining: getHunterSearchesRemaining_(account),
     estimatedSearchesNeeded: estimateHunterDomainSearchCalls_(config),
   };
 
@@ -563,11 +565,11 @@ function buildHunterApiError_(statusCode, payload, rawText, apiKey) {
 
   if (statusCode === 429) {
     const account = fetchHunterAccountInfo_(apiKey);
-    const searchesAvailable = getHunterSearchesAvailable_(account);
+    const searchesRemaining = getHunterSearchesRemaining_(account);
     const resetDate = account ? account.reset_date || 'unknown' : 'unknown';
     return new Error(
-      'Hunter usage limit reached (429). Searches available: ' +
-        searchesAvailable +
+      'Hunter usage limit reached (429). Searches remaining: ' +
+        searchesRemaining +
         '. Reset date: ' +
         resetDate +
         '. Reduce TARGET_DOMAINS or wait for your Hunter quota to reset. Details: ' +
@@ -605,13 +607,37 @@ function fetchHunterAccountInfo_(apiKey) {
   return (payload || {}).data || null;
 }
 
-function getHunterSearchesAvailable_(account) {
+function getHunterSearchesUsed_(account) {
   if (!account || !account.requests || !account.requests.searches) {
     return null;
   }
 
-  const available = Number(account.requests.searches.available);
-  return Number.isFinite(available) ? available : null;
+  const used = Number(account.requests.searches.used);
+  return Number.isFinite(used) ? used : null;
+}
+
+function getHunterSearchesLimit_(account) {
+  if (!account || !account.requests || !account.requests.searches) {
+    return null;
+  }
+
+  const limit = Number(account.requests.searches.available);
+  return Number.isFinite(limit) ? limit : null;
+}
+
+function getHunterSearchesRemaining_(account) {
+  const used = getHunterSearchesUsed_(account);
+  const limit = getHunterSearchesLimit_(account);
+
+  if (limit === null) {
+    return null;
+  }
+
+  if (used === null) {
+    return limit;
+  }
+
+  return Math.max(0, limit - used);
 }
 
 function estimateHunterDomainSearchCalls_(config) {
@@ -621,13 +647,13 @@ function estimateHunterDomainSearchCalls_(config) {
 
 function ensureHunterSearchCapacity_(config) {
   const account = fetchHunterAccountInfo_(config.hunterApiKey);
-  const available = getHunterSearchesAvailable_(account);
+  const remaining = getHunterSearchesRemaining_(account);
   const estimatedCalls = estimateHunterDomainSearchCalls_(config);
 
-  if (available !== null && available < estimatedCalls) {
+  if (remaining !== null && remaining < estimatedCalls) {
     throw new Error(
-      'Hunter does not have enough searches available for this run. Available searches: ' +
-        available +
+      'Hunter does not have enough searches remaining for this run. Searches remaining: ' +
+        remaining +
         '. Estimated searches needed: ' +
         estimatedCalls +
         '. Reset date: ' +
