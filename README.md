@@ -92,6 +92,7 @@ The deploy script:
 - `installDailyTrigger()` is safer than hourly runs because Hunter credits are limited.
 - `installHourlyTrigger()` still exists, but daily is the better default.
 - `installWeekdayMorningTrigger()` installs Monday-Friday morning triggers for automatic sending.
+- `previewHunterAccountUsage()` shows your Hunter plan name, searches remaining, reset date, and the estimated searches needed for the current domain list.
 - Scheduled runs only send when `DELIVERY_MODE=send`; otherwise they log and exit without emailing anyone.
 - When `DELIVERY_MODE=send`, the script sends only the first `MAX_SENDS_PER_RUN` contacts and places the remaining selected contacts into Gmail drafts.
 - Automatic sends are paced with a short delay between emails to avoid bursty delivery.

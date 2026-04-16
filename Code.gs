@@ -87,6 +87,7 @@ function setupRecruiterOutreach() {
 
 function previewRecruiterContacts() {
   const config = getConfig_();
+  const hunterAccount = ensureHunterSearchCapacity_(config);
   const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: true });
   const selection = selectContactsForRun_(result.ready, config, { advanceCursor: false });
   const selected = selection.contacts;
@@ -97,6 +98,8 @@ function previewRecruiterContacts() {
     availableReadyCount: result.ready.length,
     selectedCount: selected.length,
     remainingDailyQuota: plan.remainingQuota,
+    hunterSearchesAvailable: getHunterSearchesAvailable_(hunterAccount),
+    hunterResetDate: hunterAccount ? hunterAccount.reset_date || '' : '',
     sendCount: plan.send.length,
     draftCount: plan.draft.length,
     send: plan.send.map(summarizeContact_),
@@ -191,6 +194,7 @@ function removeRecruiterOutreachTriggers() {
 }
 
 function executeRecruiterOutreach_(config) {
+  const hunterAccount = ensureHunterSearchCapacity_(config);
   const result = collectRecruiterContacts_(config, { verifyMissing: true, preview: false });
   const selection = selectContactsForRun_(result.ready, config, { advanceCursor: true });
   const selectedContacts = selection.contacts;
@@ -265,6 +269,8 @@ function executeRecruiterOutreach_(config) {
     availableReadyCount: result.ready.length,
     selectedCount: selectedContacts.length,
     remainingDailyQuota: deliveryPlan.remainingQuota,
+    hunterSearchesAvailable: getHunterSearchesAvailable_(hunterAccount),
+    hunterResetDate: hunterAccount ? hunterAccount.reset_date || '' : '',
     sentCount: deliveryPlan.send.length,
     draftedCount: deliveryPlan.draft.length,
     processedCount: processed.length,
@@ -292,6 +298,20 @@ function withOutreachLock_(callback) {
 
 function copyConfig_(config) {
   return JSON.parse(JSON.stringify(config));
+}
+
+function previewHunterAccountUsage() {
+  const config = getConfig_();
+  const account = fetchHunterAccountInfo_(config.hunterApiKey);
+  const summary = {
+    planName: account ? account.plan_name || '' : '',
+    resetDate: account ? account.reset_date || '' : '',
+    searchesAvailable: getHunterSearchesAvailable_(account),
+    estimatedSearchesNeeded: estimateHunterDomainSearchCalls_(config),
+  };
+
+  Logger.log(JSON.stringify(summary, null, 2));
+  return JSON.stringify(summary, null, 2);
 }
 
 function clearOutreachState() {
@@ -363,10 +383,9 @@ function collectRecruiterContacts_(config, options) {
 function fetchHunterContactsForDomain_(domain, config) {
   const seen = {};
   const combined = [];
-  const seniorityFilters = config.hunterSeniorities.length ? config.hunterSeniorities.slice() : [''];
   const departmentFilters = uniqueList_(config.hunterDepartments.concat(['']));
 
-  function mergeContacts_(department, seniority) {
+  function mergeContacts_(department) {
     const params = {
       domain: domain,
       type: config.hunterEmailType,
@@ -375,10 +394,6 @@ function fetchHunterContactsForDomain_(domain, config) {
 
     if (department) {
       params.department = department;
-    }
-
-    if (seniority) {
-      params.seniority = seniority;
     }
 
     const response = fetchHunterJson_('/domain-search', params, config.hunterApiKey);
@@ -395,15 +410,13 @@ function fetchHunterContactsForDomain_(domain, config) {
     });
   }
 
-  departmentFilters.forEach(function (department) {
-    seniorityFilters.forEach(function (seniority) {
-      mergeContacts_(department, seniority);
-    });
-
-    if (config.hunterSeniorities.length) {
-      mergeContacts_(department, '');
+  for (let i = 0; i < departmentFilters.length; i += 1) {
+    if (combined.length >= config.maxContactsPerDomain) {
+      break;
     }
-  });
+
+    mergeContacts_(departmentFilters[i]);
+  }
 
   return combined;
 }
@@ -535,13 +548,95 @@ function fetchHunterJson_(path, params, apiKey) {
     muteHttpExceptions: true,
   });
   const statusCode = response.getResponseCode();
-  const payload = JSON.parse(response.getContentText() || '{}');
+  const rawText = response.getContentText() || '{}';
+  const payload = safeJsonParse_(rawText, {});
 
   if (statusCode >= 300) {
-    throw new Error('Hunter API request failed (' + statusCode + '): ' + (payload.errors || payload.error || response.getContentText()));
+    throw buildHunterApiError_(statusCode, payload, rawText, apiKey);
   }
 
   return payload;
+}
+
+function buildHunterApiError_(statusCode, payload, rawText, apiKey) {
+  const baseMessage = formatHunterErrorPayload_(payload, rawText);
+
+  if (statusCode === 429) {
+    const account = fetchHunterAccountInfo_(apiKey);
+    const searchesAvailable = getHunterSearchesAvailable_(account);
+    const resetDate = account ? account.reset_date || 'unknown' : 'unknown';
+    return new Error(
+      'Hunter usage limit reached (429). Searches available: ' +
+        searchesAvailable +
+        '. Reset date: ' +
+        resetDate +
+        '. Reduce TARGET_DOMAINS or wait for your Hunter quota to reset. Details: ' +
+        baseMessage
+    );
+  }
+
+  return new Error('Hunter API request failed (' + statusCode + '): ' + baseMessage);
+}
+
+function formatHunterErrorPayload_(payload, rawText) {
+  const errors = Array.isArray((payload || {}).errors) ? payload.errors : [];
+  if (errors.length) {
+    return errors
+      .map(function (error) {
+        return [error.id || '', error.details || error.message || ''].filter(Boolean).join(': ');
+      })
+      .join('; ');
+  }
+
+  return (payload && payload.error) || rawText;
+}
+
+function fetchHunterAccountInfo_(apiKey) {
+  const response = UrlFetchApp.fetch(HUNTER_BASE_URL + '/account?api_key=' + encodeURIComponent(apiKey), {
+    method: 'get',
+    muteHttpExceptions: true,
+  });
+  const statusCode = response.getResponseCode();
+  if (statusCode >= 300) {
+    return null;
+  }
+
+  const payload = safeJsonParse_(response.getContentText() || '{}', {});
+  return (payload || {}).data || null;
+}
+
+function getHunterSearchesAvailable_(account) {
+  if (!account || !account.requests || !account.requests.searches) {
+    return null;
+  }
+
+  const available = Number(account.requests.searches.available);
+  return Number.isFinite(available) ? available : null;
+}
+
+function estimateHunterDomainSearchCalls_(config) {
+  const departmentFilters = uniqueList_(config.hunterDepartments.concat(['']));
+  return config.targetDomains.length * Math.max(1, departmentFilters.length);
+}
+
+function ensureHunterSearchCapacity_(config) {
+  const account = fetchHunterAccountInfo_(config.hunterApiKey);
+  const available = getHunterSearchesAvailable_(account);
+  const estimatedCalls = estimateHunterDomainSearchCalls_(config);
+
+  if (available !== null && available < estimatedCalls) {
+    throw new Error(
+      'Hunter does not have enough searches available for this run. Available searches: ' +
+        available +
+        '. Estimated searches needed: ' +
+        estimatedCalls +
+        '. Reset date: ' +
+        (account && account.reset_date ? account.reset_date : 'unknown') +
+        '. Reduce TARGET_DOMAINS or wait for your Hunter quota to reset.'
+    );
+  }
+
+  return account;
 }
 
 function mapHunterRecordToContact_(record, domain) {
