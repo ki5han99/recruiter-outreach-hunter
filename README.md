@@ -2,7 +2,7 @@
 
 This Apps Script project replaces the old inbox-reply workflow with an outbound sourcing flow powered by Hunter.
 
-It finds recruiter or talent contacts for the company domains you explicitly provide, filters them, checks deliverability status, and creates Gmail drafts with your resume attached. When the seniority-filtered Hunter search is too sparse, it tops up with a general recruiter search for the same domain so the automation can keep finding legitimate contacts.
+It finds recruiter, talent, and data-platform decision-maker contacts for the company domains you explicitly provide, filters them, checks deliverability status, and creates Gmail drafts with your resume attached. When the seniority-filtered Hunter search is too sparse, it tops up with a general contact search for the same domain so the automation can keep finding legitimate contacts.
 
 ## What Changed
 
@@ -71,11 +71,15 @@ The deploy script:
 
 - `HUNTER_API_KEY`: Your Hunter API key.
 - `TARGET_DOMAINS`: Comma-separated or newline-separated list of company domains.
-- `HUNTER_DEPARTMENT`: Default `hr`.
+- `HUNTER_DEPARTMENTS`: Default `hr`. The script also runs an unscoped fallback search so engineering-side decision makers can still be discovered.
 - `HUNTER_EMAIL_TYPE`: Default `personal`.
 - `HUNTER_SENIORITIES`: Default `senior,executive`.
 - `MIN_CONFIDENCE`: Minimum Hunter confidence score before outreach.
-- `MAX_CONTACTS_PER_COMPANY_PER_RUN`: Limits how many recruiters from one company can be emailed in a single run.
+- `RECRUITER_POSITION_KEYWORDS`: Recruiter and talent-acquisition title keywords.
+- `DECISION_MAKER_POSITION_KEYWORDS`: Explicit hiring-manager and data-leadership titles to include.
+- `DECISION_MAKER_ROLE_KEYWORDS`: Leadership role words like manager, head, and director.
+- `DECISION_MAKER_FUNCTION_KEYWORDS`: Data-platform function words that must pair with the leadership role words.
+- `MAX_CONTACTS_PER_COMPANY_PER_RUN`: Limits how many target contacts from one company can be emailed in a single run.
 - `MAX_SENDS_PER_RUN`: Conservative auto-send cap for any run using `DELIVERY_MODE=send`.
 - `SCHEDULED_MAX_CONTACTS_PER_RUN`: Total contacts the weekday schedule can process before it drafts the overflow.
 - `ALLOWED_VERIFICATION_STATUSES`: Usually `valid`.
@@ -92,7 +96,8 @@ The deploy script:
 - When `DELIVERY_MODE=send`, the script sends only the first `MAX_SENDS_PER_RUN` contacts and places the remaining selected contacts into Gmail drafts.
 - Automatic sends are paced with a short delay between emails to avoid bursty delivery.
 - Auto-send batches are also capped by the script's remaining daily mail quota before any emails are sent.
-- Scheduled runs use the same recruiter filters as previews, but they spread sends across companies and respect the send cap before sending.
+- Scheduled runs use the same recruiter and decision-maker filters as previews, but they spread sends across companies and respect the send cap before sending.
+- Within each company, the selector prefers one decision maker and one recruiter before taking a second contact from the same lane.
 
 ## Safer Workflow
 

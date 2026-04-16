@@ -47,7 +47,7 @@ function setupRecruiterOutreach() {
     DELIVERY_MODE: 'draft',
     HUNTER_API_KEY: 'PUT_HUNTER_API_KEY_HERE',
     TARGET_DOMAINS: 'stripe.com,databricks.com,snowflake.com',
-    HUNTER_DEPARTMENT: 'hr',
+    HUNTER_DEPARTMENTS: 'hr',
     HUNTER_EMAIL_TYPE: 'personal',
     HUNTER_SENIORITIES: 'senior,executive',
     MIN_CONFIDENCE: '85',
@@ -60,6 +60,11 @@ function setupRecruiterOutreach() {
     MIN_ACCEPT_ALL_SCORE: '90',
     RECRUITER_POSITION_KEYWORDS:
       'recruiter,recruiting,recruitment,talent acquisition,talent partner,talent sourcer,sourcer,staffing',
+    DECISION_MAKER_POSITION_KEYWORDS:
+      'hiring manager,data engineering manager,data platform manager,analytics engineering manager,head of data,head of data engineering,head of data platform,director of data,director of data engineering,director of data platform,vp data engineering,vice president of data engineering',
+    DECISION_MAKER_ROLE_KEYWORDS: 'manager,head,director,vp,vice president',
+    DECISION_MAKER_FUNCTION_KEYWORDS:
+      'data engineering,data platform,analytics engineering,data warehouse,business intelligence,bi,etl,platform engineering,machine learning platform',
     BLOCKED_COMPANY_DOMAINS:
       'lensa.com,linkedin.com,indeed.com,greenhouse.io,workday.com,lever.co,smartrecruiters.com,breezy.hr,ashbyhq.com,wellfound.com',
     EMAIL_SUBJECT_TEMPLATE: DEFAULT_SUBJECT_TEMPLATE,
@@ -309,14 +314,16 @@ function collectRecruiterContacts_(config, options) {
       const contact = mapHunterRecordToContact_(record, domain);
       let reason = null;
 
+      contact.targetType = getTargetType_(contact, config);
+
       if (!normalizedEmail) {
         reason = 'missing_email';
       } else if (seenEmails[normalizedEmail]) {
         reason = 'duplicate_in_results';
       } else if (state[normalizedEmail]) {
         reason = 'already_processed';
-      } else if (!passesRoleFilter_(contact, config)) {
-        reason = 'non_recruiting_role';
+      } else if (!contact.targetType) {
+        reason = 'non_target_role';
       } else if (!passesPreVerificationGate_(contact, config)) {
         reason = 'below_min_confidence';
       }
@@ -352,14 +359,18 @@ function fetchHunterContactsForDomain_(domain, config) {
   const seen = {};
   const combined = [];
   const seniorityFilters = config.hunterSeniorities.length ? config.hunterSeniorities.slice() : [''];
+  const departmentFilters = uniqueList_(config.hunterDepartments.concat(['']));
 
-  function mergeContactsForSeniority_(seniority) {
+  function mergeContacts_(department, seniority) {
     const params = {
       domain: domain,
-      department: config.hunterDepartment,
       type: config.hunterEmailType,
       limit: String(config.maxContactsPerDomain),
     };
+
+    if (department) {
+      params.department = department;
+    }
 
     if (seniority) {
       params.seniority = seniority;
@@ -379,13 +390,15 @@ function fetchHunterContactsForDomain_(domain, config) {
     });
   }
 
-  seniorityFilters.forEach(function (seniority) {
-    mergeContactsForSeniority_(seniority);
-  });
+  departmentFilters.forEach(function (department) {
+    seniorityFilters.forEach(function (seniority) {
+      mergeContacts_(department, seniority);
+    });
 
-  if (config.hunterSeniorities.length && combined.length < config.maxContactsPerDomain) {
-    mergeContactsForSeniority_('');
-  }
+    if (config.hunterSeniorities.length) {
+      mergeContacts_(department, '');
+    }
+  });
 
   return combined;
 }
@@ -399,19 +412,27 @@ function selectContactsForRun_(contacts, config) {
   contacts.forEach(function (contact) {
     const key = contact.companyDomain || 'unknown';
     if (!grouped[key]) {
-      grouped[key] = [];
+      grouped[key] = {
+        recruiter: [],
+        decision_maker: [],
+      };
       companyOrder.push(key);
     }
 
-    grouped[key].push(contact);
+    const targetType = contact.targetType || 'recruiter';
+    if (!grouped[key][targetType]) {
+      grouped[key][targetType] = [];
+    }
+
+    grouped[key][targetType].push(contact);
   });
 
   while (selected.length < config.maxContactsPerRun) {
     let addedThisRound = false;
 
     companyOrder.forEach(function (companyDomain) {
-      const queue = grouped[companyDomain];
-      if (!queue || !queue.length || selected.length >= config.maxContactsPerRun) {
+      const buckets = grouped[companyDomain];
+      if (!buckets || selected.length >= config.maxContactsPerRun) {
         return;
       }
 
@@ -419,7 +440,23 @@ function selectContactsForRun_(contacts, config) {
         return;
       }
 
-      selected.push(queue.shift());
+      const preferenceOrder = (perCompanyCount[companyDomain] || 0) % 2 === 0 ? ['decision_maker', 'recruiter'] : ['recruiter', 'decision_maker'];
+      let nextContact = null;
+
+      preferenceOrder.some(function (targetType) {
+        const queue = buckets[targetType] || [];
+        if (queue.length) {
+          nextContact = queue.shift();
+          return true;
+        }
+        return false;
+      });
+
+      if (!nextContact) {
+        return;
+      }
+
+      selected.push(nextContact);
       perCompanyCount[companyDomain] = (perCompanyCount[companyDomain] || 0) + 1;
       addedThisRound = true;
     });
@@ -514,15 +551,29 @@ function hydrateVerificationStatus_(contact, config) {
   return contact;
 }
 
-function passesRoleFilter_(contact, config) {
+function getTargetType_(contact, config) {
   const haystack = String(contact.position || '').toLowerCase();
   if (!haystack) {
-    return false;
+    return '';
   }
 
-  return config.recruiterPositionKeywords.some(function (keyword) {
-    return haystack.indexOf(keyword) !== -1;
-  });
+  if (containsAnyKeyword_(haystack, config.recruiterPositionKeywords)) {
+    return 'recruiter';
+  }
+
+  if (containsAnyKeyword_(haystack, config.decisionMakerPositionKeywords)) {
+    return 'decision_maker';
+  }
+
+  if (containsAnyKeyword_(haystack, config.decisionMakerRoleKeywords) && containsAnyKeyword_(haystack, config.decisionMakerFunctionKeywords)) {
+    return 'decision_maker';
+  }
+
+  return '';
+}
+
+function passesRoleFilter_(contact, config) {
+  return Boolean(getTargetType_(contact, config));
 }
 
 function passesPreVerificationGate_(contact, config) {
@@ -595,6 +646,7 @@ function summarizeContact_(contact) {
     type: contact.type,
     confidence: contact.confidence,
     verificationStatus: contact.verificationStatus || 'unverified',
+    targetType: contact.targetType || '',
   };
 }
 
@@ -627,7 +679,7 @@ function getConfig_() {
     deliveryMode: (properties.DELIVERY_MODE || 'draft').toLowerCase(),
     hunterApiKey: getRequiredProperty_(properties, 'HUNTER_API_KEY'),
     targetDomains: parseDomainList_(getRequiredProperty_(properties, 'TARGET_DOMAINS')),
-    hunterDepartment: (properties.HUNTER_DEPARTMENT || 'hr').trim(),
+    hunterDepartments: parseCsv_(properties.HUNTER_DEPARTMENTS || properties.HUNTER_DEPARTMENT || 'hr'),
     hunterEmailType: (properties.HUNTER_EMAIL_TYPE || 'personal').trim(),
     hunterSeniorities: parseCsv_(properties.HUNTER_SENIORITIES || 'senior,executive'),
     minConfidence: parsePositiveInt_(properties.MIN_CONFIDENCE || '85', 'MIN_CONFIDENCE'),
@@ -644,7 +696,19 @@ function getConfig_() {
     ),
     allowedVerificationStatuses: parseCsv_(properties.ALLOWED_VERIFICATION_STATUSES || 'valid').map(normalizeVerificationStatus_),
     minAcceptAllScore: parsePositiveInt_(properties.MIN_ACCEPT_ALL_SCORE || '90', 'MIN_ACCEPT_ALL_SCORE'),
-    recruiterPositionKeywords: parseCsv_(properties.RECRUITER_POSITION_KEYWORDS || ''),
+    recruiterPositionKeywords: parseCsv_(
+      properties.RECRUITER_POSITION_KEYWORDS ||
+        'recruiter,recruiting,recruitment,talent acquisition,talent partner,talent sourcer,sourcer,staffing'
+    ),
+    decisionMakerPositionKeywords: parseCsv_(
+      properties.DECISION_MAKER_POSITION_KEYWORDS ||
+        'hiring manager,data engineering manager,data platform manager,analytics engineering manager,head of data,head of data engineering,head of data platform,director of data,director of data engineering,director of data platform,vp data engineering,vice president of data engineering'
+    ),
+    decisionMakerRoleKeywords: parseCsv_(properties.DECISION_MAKER_ROLE_KEYWORDS || 'manager,head,director,vp,vice president'),
+    decisionMakerFunctionKeywords: parseCsv_(
+      properties.DECISION_MAKER_FUNCTION_KEYWORDS ||
+        'data engineering,data platform,analytics engineering,data warehouse,business intelligence,bi,etl,platform engineering,machine learning platform'
+    ),
     blockedCompanyDomains: parseCsv_(properties.BLOCKED_COMPANY_DOMAINS || '').map(normalizeDomain_),
     emailSubjectTemplate: decodeScriptPropertyText_(properties.EMAIL_SUBJECT_TEMPLATE || DEFAULT_SUBJECT_TEMPLATE),
     introTemplate: decodeScriptPropertyText_(properties.INTRO_TEMPLATE || DEFAULT_INTRO_TEMPLATE),
@@ -824,6 +888,24 @@ function parseCsv_(value) {
       return item.trim();
     })
     .filter(Boolean);
+}
+
+function uniqueList_(items) {
+  const seen = {};
+  return (items || []).filter(function (item) {
+    const key = String(item || '').trim().toLowerCase();
+    if (seen[key]) {
+      return false;
+    }
+    seen[key] = true;
+    return true;
+  });
+}
+
+function containsAnyKeyword_(haystack, keywords) {
+  return (keywords || []).some(function (keyword) {
+    return keyword && haystack.indexOf(String(keyword).toLowerCase()) !== -1;
+  });
 }
 
 function decodeScriptPropertyText_(value) {
