@@ -22,6 +22,9 @@ const DEFAULT_MAX_LEAD_QUEUE_SIZE = 250;
 const DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY = 1;
 const DEFAULT_COMPANY_COOLDOWN_DAYS = 1;
 const DEFAULT_HUNTER_DEPARTMENTS = 'hr,it,management,executive';
+const DEFAULT_HUNTER_REQUEST_LIMIT = 10;
+const DEFAULT_HUNTER_REQUEST_DELAY_MS = 1000;
+const DEFAULT_MAX_DOMAINS_PER_LEAD_LOAD = 12;
 const SEND_DELAY_MS = 2000;
 
 const DEFAULT_INTRO_TEMPLATE = [
@@ -61,6 +64,9 @@ function setupRecruiterOutreach() {
       'microsoft.com,meta.com,fanduel.com,google.com,insightglobal.com,walmart.com,motionrecruitment.com,brooksource.com',
     HUNTER_DEPARTMENTS: DEFAULT_HUNTER_DEPARTMENTS,
     HUNTER_INCLUDE_UNSCOPED_SEARCH: 'false',
+    HUNTER_REQUEST_LIMIT: String(DEFAULT_HUNTER_REQUEST_LIMIT),
+    HUNTER_REQUEST_DELAY_MS: String(DEFAULT_HUNTER_REQUEST_DELAY_MS),
+    MAX_DOMAINS_PER_LEAD_LOAD: String(DEFAULT_MAX_DOMAINS_PER_LEAD_LOAD),
     HUNTER_EMAIL_TYPE: 'personal',
     HUNTER_SENIORITIES: 'senior,executive',
     MIN_CONFIDENCE: '85',
@@ -257,7 +263,7 @@ function removeTriggersForHandlers_(handlerNames) {
 
 function loadHunterLeads() {
   const config = getConfig_();
-  const hunterAccount = ensureHunterSearchCapacity_(config);
+  const hunterAccount = ensureHunterSearchCapacity_(config, { domainCount: config.maxDomainsPerLeadLoad });
   const queue = loadLeadQueue_();
   const state = loadOutreachState_();
   const blockedLoadedCompanies = getCompaniesLoadedWithinCooldown_(loadLeadLoadState_(), config.companyCooldownDays);
@@ -266,6 +272,7 @@ function loadHunterLeads() {
     verifyMissing: false,
     preview: false,
     blockedCompanyDomains: blockedLoadedCompanies,
+    maxSearchedDomains: config.maxDomainsPerLeadLoad,
   });
   const freshContacts = result.ready.filter(function (contact) {
     return contact.email && !state[contact.email] && !queuedEmails[contact.email];
@@ -296,6 +303,7 @@ function loadHunterLeads() {
     freshReadyCount: freshContacts.length,
     addedCount: newLeads.length,
     queueCount: mergedLeads.length,
+    maxDomainsPerLeadLoad: config.maxDomainsPerLeadLoad,
     searchedDomainCount: (result.searchedDomains || []).length,
     searchedDomains: result.searchedDomains || [],
     added: newLeads.map(summarizeContact_),
@@ -604,6 +612,7 @@ function collectRecruiterContacts_(config, options) {
   const skipped = [];
   const seenEmails = {};
   const searchedDomains = [];
+  const maxSearchedDomains = Number(contactOptions.maxSearchedDomains) || config.targetDomains.length;
 
   config.targetDomains.forEach(function (domain) {
     if (config.blockedCompanyDomains.indexOf(domain) !== -1) {
@@ -613,6 +622,11 @@ function collectRecruiterContacts_(config, options) {
 
     if (blockedCompaniesRecently[domain] || blockedCompaniesFromOptions[domain]) {
       skipped.push({ companyDomain: domain, reason: 'company_cooldown' });
+      return;
+    }
+
+    if (searchedDomains.length >= maxSearchedDomains) {
+      skipped.push({ companyDomain: domain, reason: 'domain_search_limit' });
       return;
     }
 
@@ -671,10 +685,16 @@ function fetchHunterContactsForDomain_(domain, config) {
   const departmentFilters = buildHunterDepartmentFilters_(config);
 
   function mergeContacts_(department) {
+    const remaining = config.maxContactsPerDomain - combined.length;
+    const requestLimit = Math.min(config.hunterRequestLimit, remaining);
+    if (requestLimit <= 0) {
+      return;
+    }
+
     const params = {
       domain: domain,
       type: config.hunterEmailType,
-      limit: String(config.maxContactsPerDomain),
+      limit: String(requestLimit),
     };
 
     if (department) {
@@ -682,7 +702,7 @@ function fetchHunterContactsForDomain_(domain, config) {
     }
 
     const response = fetchHunterJson_('/domain-search', params, config.hunterApiKey);
-    const emails = (((response || {}).data || {}).emails || []).slice(0, config.maxContactsPerDomain);
+    const emails = (((response || {}).data || {}).emails || []).slice(0, requestLimit);
 
     emails.forEach(function (emailRecord) {
       const key = normalizeEmail_(emailRecord.value || emailRecord.email || '');
@@ -701,6 +721,10 @@ function fetchHunterContactsForDomain_(domain, config) {
     }
 
     mergeContacts_(departmentFilters[i]);
+
+    if (config.hunterRequestDelayMs > 0 && i < departmentFilters.length - 1 && combined.length < config.maxContactsPerDomain) {
+      Utilities.sleep(config.hunterRequestDelayMs);
+    }
   }
 
   return combined;
@@ -828,10 +852,16 @@ function fetchHunterJson_(path, params, apiKey) {
     .concat('api_key=' + encodeURIComponent(apiKey))
     .join('&');
 
-  const response = UrlFetchApp.fetch(HUNTER_BASE_URL + path + '?' + query, {
-    method: 'get',
-    muteHttpExceptions: true,
-  });
+  let response;
+  try {
+    response = UrlFetchApp.fetch(HUNTER_BASE_URL + path + '?' + query, {
+      method: 'get',
+      muteHttpExceptions: true,
+    });
+  } catch (error) {
+    throw buildUrlFetchError_(error);
+  }
+
   const statusCode = response.getResponseCode();
   const rawText = response.getContentText() || '{}';
   const payload = safeJsonParse_(rawText, {});
@@ -841,6 +871,22 @@ function fetchHunterJson_(path, params, apiKey) {
   }
 
   return payload;
+}
+
+function buildUrlFetchError_(error) {
+  const message = redactSensitiveUrlParams_(String((error && error.message) || error || 'unknown error'));
+  if (message.toLowerCase().indexOf('bandwidth quota exceeded') !== -1) {
+    return new Error(
+      'Apps Script UrlFetch bandwidth quota exceeded while calling Hunter. Reduce HUNTER_REQUEST_LIMIT or MAX_CONTACTS_PER_DOMAIN, then wait a few minutes before retrying. Details: ' +
+        message
+    );
+  }
+
+  return new Error('Hunter request failed before a response was received. Details: ' + message);
+}
+
+function redactSensitiveUrlParams_(text) {
+  return String(text || '').replace(/api_key=[^&\s]+/g, 'api_key=REDACTED');
 }
 
 function buildHunterApiError_(statusCode, payload, rawText, apiKey) {
@@ -923,9 +969,10 @@ function getHunterSearchesRemaining_(account) {
   return Math.max(0, limit - used);
 }
 
-function estimateHunterDomainSearchCalls_(config) {
+function estimateHunterDomainSearchCalls_(config, domainCount) {
   const departmentFilters = buildHunterDepartmentFilters_(config);
-  return config.targetDomains.length * Math.max(1, departmentFilters.length);
+  const domainsToSearch = Math.min(config.targetDomains.length, Number(domainCount) || config.targetDomains.length);
+  return domainsToSearch * Math.max(1, departmentFilters.length);
 }
 
 function buildHunterDepartmentFilters_(config) {
@@ -937,10 +984,10 @@ function buildHunterDepartmentFilters_(config) {
   return departments.length ? departments : [''];
 }
 
-function ensureHunterSearchCapacity_(config) {
+function ensureHunterSearchCapacity_(config, options) {
   const account = fetchHunterAccountInfo_(config.hunterApiKey);
   const remaining = getHunterSearchesRemaining_(account);
-  const estimatedCalls = estimateHunterDomainSearchCalls_(config);
+  const estimatedCalls = estimateHunterDomainSearchCalls_(config, (options || {}).domainCount);
 
   if (remaining !== null && remaining < estimatedCalls) {
     throw new Error(
@@ -1126,10 +1173,19 @@ function getConfig_() {
     targetDomains: parseDomainList_(getRequiredProperty_(properties, 'TARGET_DOMAINS')),
     hunterDepartments: parseCsv_(properties.HUNTER_DEPARTMENTS || properties.HUNTER_DEPARTMENT || DEFAULT_HUNTER_DEPARTMENTS),
     hunterIncludeUnscopedSearch: parseBoolean_(properties.HUNTER_INCLUDE_UNSCOPED_SEARCH || 'false', 'HUNTER_INCLUDE_UNSCOPED_SEARCH'),
+    hunterRequestLimit: parsePositiveInt_(properties.HUNTER_REQUEST_LIMIT || String(DEFAULT_HUNTER_REQUEST_LIMIT), 'HUNTER_REQUEST_LIMIT'),
+    hunterRequestDelayMs: parseNonNegativeInt_(
+      properties.HUNTER_REQUEST_DELAY_MS || String(DEFAULT_HUNTER_REQUEST_DELAY_MS),
+      'HUNTER_REQUEST_DELAY_MS'
+    ),
     hunterEmailType: (properties.HUNTER_EMAIL_TYPE || 'personal').trim(),
     hunterSeniorities: parseCsv_(properties.HUNTER_SENIORITIES || 'senior,executive'),
     minConfidence: parsePositiveInt_(properties.MIN_CONFIDENCE || '85', 'MIN_CONFIDENCE'),
     maxContactsPerDomain: parsePositiveInt_(properties.MAX_CONTACTS_PER_DOMAIN || '10', 'MAX_CONTACTS_PER_DOMAIN'),
+    maxDomainsPerLeadLoad: parsePositiveInt_(
+      properties.MAX_DOMAINS_PER_LEAD_LOAD || String(DEFAULT_MAX_DOMAINS_PER_LEAD_LOAD),
+      'MAX_DOMAINS_PER_LEAD_LOAD'
+    ),
     maxContactsPerRun: parsePositiveInt_(properties.MAX_CONTACTS_PER_RUN || '15', 'MAX_CONTACTS_PER_RUN'),
     maxContactsPerCompanyPerRun: parsePositiveInt_(
       properties.MAX_CONTACTS_PER_COMPANY_PER_RUN || String(DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN),

@@ -76,9 +76,12 @@ The deploy script:
 - `TARGET_DOMAINS`: Comma-separated or newline-separated list of company domains.
 - `HUNTER_DEPARTMENTS`: Default `hr,it,management,executive`, so Hunter is queried for recruiter, IT/engineering, management, and executive contacts up front.
 - `HUNTER_INCLUDE_UNSCOPED_SEARCH`: Default `false`. Set to `true` only if you want an extra broad Hunter search after the department-scoped searches.
+- `HUNTER_REQUEST_LIMIT`: Maximum Hunter records requested in a single API call. Default `10` to avoid Apps Script UrlFetch bandwidth spikes on large domains.
+- `HUNTER_REQUEST_DELAY_MS`: Delay between Hunter department searches for the same domain. Default `1000`.
 - `HUNTER_EMAIL_TYPE`: Default `personal`.
 - `HUNTER_SENIORITIES`: Default `senior,executive`.
 - `MIN_CONFIDENCE`: Minimum Hunter confidence score before outreach.
+- `MAX_DOMAINS_PER_LEAD_LOAD`: Maximum company domains queried by one evening lead-load run. Default `12`, so large target lists rotate over multiple days instead of overloading Apps Script.
 - `RECRUITER_POSITION_KEYWORDS`: Recruiter and talent-acquisition title keywords.
 - `DECISION_MAKER_POSITION_KEYWORDS`: Explicit hiring-manager and data-leadership titles to include.
 - `DECISION_MAKER_ROLE_KEYWORDS`: Leadership role words like manager, head, and director.
