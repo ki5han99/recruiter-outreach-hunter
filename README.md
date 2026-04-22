@@ -65,6 +65,7 @@ The deploy script:
 - The weekday scheduler sends at 9:00 AM `America/New_York` time on Monday through Friday.
 - Evening lead-load runs source and store up to 50 fresh leads from Hunter by default.
 - Morning send runs use the stored queue only; they do not query Hunter live.
+- Evening Hunter lead loads skip companies still inside the cooldown window, so they do not spend searches on companies already queried or contacted the prior business day.
 - Scheduled send runs select up to 15 queued contacts per day by default, auto-send up to 10, and draft the overflow so the batch stays conservative.
 - `MAX_SENDS_PER_RUN` controls the automatic send cap, and `SCHEDULED_MAX_CONTACTS_PER_RUN` controls how many total queued contacts the morning run can prepare.
 - Each send run defaults to one email per company per day using `MAX_EMAILS_PER_COMPANY_PER_DAY=1`, and `COMPANY_COOLDOWN_DAYS=1` prevents sending to the same company today or yesterday.
@@ -107,7 +108,7 @@ The deploy script:
 - Automatic sends are paced with a short delay between emails to avoid bursty delivery.
 - Auto-send batches are also capped by the script's remaining daily mail quota before any emails are sent.
 - The sender skips any email already in `OUTREACH_STATE_JSON`, so the same recruiter is not sent twice.
-- The sender skips companies already sent today or yesterday by default, so it does not contact the same company two days in a row.
+- The lead loader skips companies already queried or sent today/yesterday by default, and the sender skips companies already sent today/yesterday, so the workflow avoids back-to-back company outreach.
 
 ## Safer Workflow
 

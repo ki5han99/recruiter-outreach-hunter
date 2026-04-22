@@ -6,6 +6,7 @@ const LABEL_NAMES = {
 const HUNTER_BASE_URL = 'https://api.hunter.io/v2';
 const OUTREACH_STATE_KEY = 'OUTREACH_STATE_JSON';
 const LEAD_QUEUE_KEY = 'OUTREACH_LEAD_QUEUE_JSON';
+const LEAD_LOAD_STATE_KEY = 'OUTREACH_LEAD_LOAD_STATE_JSON';
 const LEAD_QUEUE_CHUNK_SIZE = 7000;
 const COMPANY_CURSOR_KEY = 'OUTREACH_COMPANY_CURSOR';
 const SCHEDULED_TRIGGER_HANDLER = 'runScheduledRecruiterOutreach';
@@ -95,6 +96,10 @@ function setupRecruiterOutreach() {
     properties.setProperty(OUTREACH_STATE_KEY, '{}');
   }
 
+  if (!existing[LEAD_LOAD_STATE_KEY]) {
+    properties.setProperty(LEAD_LOAD_STATE_KEY, '{}');
+  }
+
   if (!readChunkedProperty_(LEAD_QUEUE_KEY)) {
     saveLeadQueue_({ leads: [], updatedAt: new Date().toISOString() });
   }
@@ -105,7 +110,11 @@ function setupRecruiterOutreach() {
 function previewRecruiterContacts() {
   const config = getConfig_();
   const hunterAccount = ensureHunterSearchCapacity_(config);
-  const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: true });
+  const result = collectRecruiterContacts_(config, {
+    verifyMissing: false,
+    preview: true,
+    blockedCompanyDomains: getCompaniesLoadedWithinCooldown_(loadLeadLoadState_(), config.companyCooldownDays),
+  });
   const selection = selectContactsForRun_(result.ready, config, { advanceCursor: false });
   const selected = selection.contacts;
   const plan = planDelivery_(selected, config);
@@ -248,8 +257,13 @@ function loadHunterLeads() {
   const hunterAccount = ensureHunterSearchCapacity_(config);
   const queue = loadLeadQueue_();
   const state = loadOutreachState_();
+  const blockedLoadedCompanies = getCompaniesLoadedWithinCooldown_(loadLeadLoadState_(), config.companyCooldownDays);
   const queuedEmails = buildLeadEmailMap_(queue.leads || []);
-  const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: false });
+  const result = collectRecruiterContacts_(config, {
+    verifyMissing: false,
+    preview: false,
+    blockedCompanyDomains: blockedLoadedCompanies,
+  });
   const freshContacts = result.ready.filter(function (contact) {
     return contact.email && !state[contact.email] && !queuedEmails[contact.email];
   });
@@ -269,6 +283,7 @@ function loadHunterLeads() {
     leads: mergedLeads,
     updatedAt: queuedAt,
   });
+  recordLeadLoadDomains_(result.searchedDomains || []);
 
   const summary = {
     action: 'load_leads',
@@ -278,6 +293,8 @@ function loadHunterLeads() {
     freshReadyCount: freshContacts.length,
     addedCount: newLeads.length,
     queueCount: mergedLeads.length,
+    searchedDomainCount: (result.searchedDomains || []).length,
+    searchedDomains: result.searchedDomains || [],
     added: newLeads.map(summarizeContact_),
     skippedCount: result.skipped.length,
   };
@@ -565,8 +582,9 @@ function previewHunterAccountUsage() {
 function clearOutreachState() {
   const properties = PropertiesService.getScriptProperties();
   properties.setProperty(OUTREACH_STATE_KEY, '{}');
+  properties.setProperty(LEAD_LOAD_STATE_KEY, '{}');
   properties.deleteProperty(COMPANY_CURSOR_KEY);
-  return 'Outreach state and company rotation cleared.';
+  return 'Outreach state, lead load state, and company rotation cleared.';
 }
 
 function clearLeadQueue() {
@@ -575,10 +593,14 @@ function clearLeadQueue() {
 }
 
 function collectRecruiterContacts_(config, options) {
+  const contactOptions = options || {};
   const state = loadOutreachState_();
+  const blockedCompaniesRecently = getCompaniesContactedWithinCooldown_(state, config.companyCooldownDays);
+  const blockedCompaniesFromOptions = contactOptions.blockedCompanyDomains || {};
   const ready = [];
   const skipped = [];
   const seenEmails = {};
+  const searchedDomains = [];
 
   config.targetDomains.forEach(function (domain) {
     if (config.blockedCompanyDomains.indexOf(domain) !== -1) {
@@ -586,6 +608,12 @@ function collectRecruiterContacts_(config, options) {
       return;
     }
 
+    if (blockedCompaniesRecently[domain] || blockedCompaniesFromOptions[domain]) {
+      skipped.push({ companyDomain: domain, reason: 'company_cooldown' });
+      return;
+    }
+
+    searchedDomains.push(domain);
     const records = fetchHunterContactsForDomain_(domain, config);
     records.forEach(function (record) {
       const normalizedEmail = normalizeEmail_(record.value || record.email || '');
@@ -611,7 +639,7 @@ function collectRecruiterContacts_(config, options) {
         return;
       }
 
-      if (options.verifyMissing) {
+      if (contactOptions.verifyMissing) {
         hydrateVerificationStatus_(contact, config);
       } else {
         contact.verificationStatus = normalizeVerificationStatus_(contact.verificationStatus || '');
@@ -630,6 +658,7 @@ function collectRecruiterContacts_(config, options) {
   return {
     ready: ready,
     skipped: skipped,
+    searchedDomains: searchedDomains,
   };
 }
 
@@ -1215,6 +1244,29 @@ function saveLeadQueue_(queue) {
   writeChunkedProperty_(LEAD_QUEUE_KEY, JSON.stringify(queue || { leads: [], updatedAt: '' }));
 }
 
+function loadLeadLoadState_() {
+  const raw = PropertiesService.getScriptProperties().getProperty(LEAD_LOAD_STATE_KEY) || '{}';
+  return safeJsonParse_(raw, {});
+}
+
+function saveLeadLoadState_(state) {
+  PropertiesService.getScriptProperties().setProperty(LEAD_LOAD_STATE_KEY, JSON.stringify(state || {}));
+}
+
+function recordLeadLoadDomains_(domains) {
+  const state = loadLeadLoadState_();
+  const loadedAt = new Date().toISOString();
+
+  uniqueList_(domains || []).forEach(function (domain) {
+    const companyDomain = normalizeDomain_(domain || '');
+    if (companyDomain) {
+      state[companyDomain] = { loadedAt: loadedAt };
+    }
+  });
+
+  saveLeadLoadState_(state);
+}
+
 function readChunkedProperty_(baseKey) {
   const properties = PropertiesService.getScriptProperties();
   const chunkCount = Number(properties.getProperty(baseKey + '_CHUNKS') || '0');
@@ -1365,6 +1417,31 @@ function getCompaniesContactedWithinCooldown_(state, cooldownDays) {
     const companyDomain = normalizeDomain_(item.companyDomain || '');
     if (companyDomain) {
       companies[companyDomain] = true;
+    }
+  });
+
+  return companies;
+}
+
+function getCompaniesLoadedWithinCooldown_(state, cooldownDays) {
+  const companies = {};
+  const blockedDates = {};
+  const now = new Date();
+  const dayCount = Math.max(0, Number(cooldownDays) || 0);
+
+  for (let offset = 0; offset <= dayCount; offset += 1) {
+    const date = new Date(now.getTime() - offset * 24 * 60 * 60 * 1000);
+    blockedDates[Utilities.formatDate(date, SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd')] = true;
+  }
+
+  Object.keys(state || {}).forEach(function (companyDomain) {
+    const item = state[companyDomain] || {};
+    const loadedAt = item.loadedAt ? new Date(item.loadedAt) : null;
+    const loadedDate = loadedAt ? Utilities.formatDate(loadedAt, SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd') : '';
+    const normalizedDomain = normalizeDomain_(companyDomain || '');
+
+    if (normalizedDomain && loadedDate && blockedDates[loadedDate]) {
+      companies[normalizedDomain] = true;
     }
   });
 
