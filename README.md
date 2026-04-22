@@ -2,7 +2,7 @@
 
 This Apps Script project replaces the old inbox-reply workflow with an outbound sourcing flow powered by Hunter.
 
-It finds recruiter, talent, and data-platform decision-maker contacts for the company domains you explicitly provide, filters them, checks deliverability status, and creates Gmail drafts with your resume attached. When the seniority-filtered Hunter search is too sparse, it tops up with a general contact search for the same domain so the automation can keep finding legitimate contacts.
+It finds recruiter, talent, and data-platform decision-maker contacts for the company domains you explicitly provide, filters them, checks deliverability status, stores them in a lead queue, and sends or drafts Gmail outreach with your resume attached. The normal workflow is split in two: source leads from Hunter in the evening, then send from the stored queue the next morning.
 
 ## What Changed
 
@@ -26,10 +26,10 @@ It finds recruiter, talent, and data-platform decision-maker contacts for the co
 5. Set `HUNTER_API_KEY` to your Hunter API key.
 6. Replace `TARGET_DOMAINS` with the company domains you actually want to target.
 7. Run `setupRecruiterOutreach()`.
-8. Run `previewRecruiterContacts()`.
-9. Review the preview results in the Apps Script logs.
-10. Run `runRecruiterOutreach()` only after the preview looks good.
-11. When you are ready for automatic weekday sending, set `DELIVERY_MODE=send` and run `installWeekdayMorningTrigger()`.
+8. Run `loadHunterLeads()` to fill the stored lead queue.
+9. Run `previewLeadQueue()` and review the queued contacts that would be sent or drafted.
+10. Run `runRecruiterOutreach()` only after the queue preview looks good.
+11. When you are ready for automation, set `DELIVERY_MODE=send` and run `installRecruiterOutreachWorkflowTriggers()`.
 
 
 ## Local Workflow
@@ -63,9 +63,11 @@ The deploy script:
 - Only add `accept_all` later if you are comfortable with a higher bounce risk.
 - Start with a short domain list rather than a huge batch.
 - The weekday scheduler sends at 9:00 AM `America/New_York` time on Monday through Friday.
-- Scheduled runs select up to 15 contacts per day by default, auto-send up to 10, and draft the overflow so the batch stays conservative.
-- `MAX_SENDS_PER_RUN` controls the automatic send cap, and `SCHEDULED_MAX_CONTACTS_PER_RUN` controls how many total contacts the weekday run can prepare.
-- Each run spreads outreach across companies using `MAX_CONTACTS_PER_COMPANY_PER_RUN` so you do not hit one company too hard in a single batch.
+- Evening lead-load runs source and store up to 50 fresh leads from Hunter by default.
+- Morning send runs use the stored queue only; they do not query Hunter live.
+- Scheduled send runs select up to 15 queued contacts per day by default, auto-send up to 10, and draft the overflow so the batch stays conservative.
+- `MAX_SENDS_PER_RUN` controls the automatic send cap, and `SCHEDULED_MAX_CONTACTS_PER_RUN` controls how many total queued contacts the morning run can prepare.
+- Each send run defaults to one email per company per day using `MAX_EMAILS_PER_COMPANY_PER_DAY=1`, so repeated runs do not keep hitting Google or Motion Recruitment on the same day.
 
 ## Main Properties
 
@@ -79,9 +81,13 @@ The deploy script:
 - `DECISION_MAKER_POSITION_KEYWORDS`: Explicit hiring-manager and data-leadership titles to include.
 - `DECISION_MAKER_ROLE_KEYWORDS`: Leadership role words like manager, head, and director.
 - `DECISION_MAKER_FUNCTION_KEYWORDS`: Data-platform function words that must pair with the leadership role words.
-- `MAX_CONTACTS_PER_COMPANY_PER_RUN`: Limits how many target contacts from one company can be emailed in a single run.
+- `MAX_CONTACTS_PER_COMPANY_PER_RUN`: Limits how many target contacts from one company can be selected in one run.
+- `MAX_EMAILS_PER_COMPANY_PER_DAY`: Limits how many emails can be sent to one company per day. Default `1`.
 - `MAX_SENDS_PER_RUN`: Conservative auto-send cap for any run using `DELIVERY_MODE=send`.
-- `SCHEDULED_MAX_CONTACTS_PER_RUN`: Total contacts the weekday schedule can process before it drafts the overflow.
+- `SCHEDULED_MAX_CONTACTS_PER_RUN`: Total queued contacts the weekday morning send can process before it drafts the overflow.
+- `MAX_LEADS_STORED_PER_LOAD`: Maximum fresh Hunter leads to add during each evening load.
+- `MAX_LEADS_PER_COMPANY_PER_LOAD`: Maximum leads stored from one company in a single Hunter load.
+- `MAX_LEAD_QUEUE_SIZE`: Maximum number of leads retained in the stored queue.
 - `ALLOWED_VERIFICATION_STATUSES`: Usually `valid`.
 - `MIN_ACCEPT_ALL_SCORE`: Used only if you allow `accept_all`.
 
@@ -91,24 +97,25 @@ The deploy script:
 - `clearOutreachState()` resets that memory if you intentionally want to rerun a domain list.
 - `installDailyTrigger()` is safer than hourly runs because Hunter credits are limited.
 - `installHourlyTrigger()` still exists, but daily is the better default.
-- `installWeekdayMorningTrigger()` installs Monday-Friday morning triggers for automatic sending.
+- `installRecruiterOutreachWorkflowTriggers()` installs both workflows: Hunter lead loading at 6:00 PM New York time and queued sending at 9:00 AM New York time, Monday through Friday.
+- `loadHunterLeads()` sources fresh Hunter contacts and stores them in the lead queue.
+- `previewLeadQueue()` shows what the morning sender would send or draft from the stored queue.
 - `previewHunterAccountUsage()` shows your Hunter plan name, searches remaining, reset date, and the estimated searches needed for the current domain list.
-- Scheduled runs only send when `DELIVERY_MODE=send`; otherwise they log and exit without emailing anyone.
-- When `DELIVERY_MODE=send`, the script sends only the first `MAX_SENDS_PER_RUN` contacts and places the remaining selected contacts into Gmail drafts.
+- Scheduled sends only send when `DELIVERY_MODE=send`; otherwise they log and exit without emailing anyone.
+- When `DELIVERY_MODE=send`, the script sends only the first `MAX_SENDS_PER_RUN` queued contacts and places the remaining selected contacts into Gmail drafts.
 - Automatic sends are paced with a short delay between emails to avoid bursty delivery.
 - Auto-send batches are also capped by the script's remaining daily mail quota before any emails are sent.
-- Scheduled runs use the same recruiter and decision-maker filters as previews, but they spread sends across companies and respect the send cap before sending.
-- Within each company, the selector prefers one decision maker and one recruiter before taking a second contact from the same lane.
+- The sender skips any email already in `OUTREACH_STATE_JSON`, so the same recruiter is not sent twice.
+- The sender skips companies already sent today, so repeated same-day runs do not keep sending to the same company.
 
 ## Safer Workflow
 
-1. Add 5 to 10 target domains.
-2. Run `previewRecruiterContacts()`.
-3. Confirm the names, titles, and companies look legitimate.
-4. Run `runRecruiterOutreach()` in draft mode.
-5. Review the drafts in Gmail.
-6. Set `DELIVERY_MODE=send` only after the drafts look right.
-7. Install `installWeekdayMorningTrigger()` when you are ready for automatic weekday sending.
+1. Add enough target domains to support the number of daily emails you want. With `MAX_EMAILS_PER_COMPANY_PER_DAY=1`, 20 daily sends require at least 20 companies with eligible leads.
+2. Run `loadHunterLeads()` in the evening or manually when you want to refresh the queue.
+3. Run `previewLeadQueue()` to confirm the queued names, titles, and companies look legitimate.
+4. Run `runRecruiterOutreach()` in draft mode if you want to review one batch first.
+5. Set `DELIVERY_MODE=send` only after the queued preview looks right.
+6. Install `installRecruiterOutreachWorkflowTriggers()` when you are ready for automatic evening loading and morning sending.
 
 ## Notes
 

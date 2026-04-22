@@ -5,13 +5,20 @@ const LABEL_NAMES = {
 
 const HUNTER_BASE_URL = 'https://api.hunter.io/v2';
 const OUTREACH_STATE_KEY = 'OUTREACH_STATE_JSON';
+const LEAD_QUEUE_KEY = 'OUTREACH_LEAD_QUEUE_JSON';
+const LEAD_QUEUE_CHUNK_SIZE = 7000;
 const COMPANY_CURSOR_KEY = 'OUTREACH_COMPANY_CURSOR';
 const SCHEDULED_TRIGGER_HANDLER = 'runScheduledRecruiterOutreach';
+const LEAD_LOAD_TRIGGER_HANDLER = 'runScheduledLeadLoad';
 const SCHEDULED_SEND_TIMEZONE = 'America/New_York';
 const SCHEDULED_SEND_HOUR = 9;
+const LEAD_LOAD_HOUR = 18;
 const DEFAULT_SAFE_SEND_CAP = 10;
 const DEFAULT_SCHEDULED_CONTACT_CAP = 15;
-const DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN = 2;
+const DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN = 1;
+const DEFAULT_MAX_LEADS_STORED_PER_LOAD = 50;
+const DEFAULT_MAX_LEAD_QUEUE_SIZE = 250;
+const DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY = 1;
 const SEND_DELAY_MS = 2000;
 
 const DEFAULT_INTRO_TEMPLATE = [
@@ -57,6 +64,10 @@ function setupRecruiterOutreach() {
     MAX_CONTACTS_PER_COMPANY_PER_RUN: String(DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN),
     MAX_SENDS_PER_RUN: String(DEFAULT_SAFE_SEND_CAP),
     SCHEDULED_MAX_CONTACTS_PER_RUN: String(DEFAULT_SCHEDULED_CONTACT_CAP),
+    MAX_LEADS_STORED_PER_LOAD: String(DEFAULT_MAX_LEADS_STORED_PER_LOAD),
+    MAX_LEADS_PER_COMPANY_PER_LOAD: '5',
+    MAX_LEAD_QUEUE_SIZE: String(DEFAULT_MAX_LEAD_QUEUE_SIZE),
+    MAX_EMAILS_PER_COMPANY_PER_DAY: String(DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY),
     ALLOWED_VERIFICATION_STATUSES: 'valid',
     MIN_ACCEPT_ALL_SCORE: '90',
     RECRUITER_POSITION_KEYWORDS:
@@ -82,7 +93,11 @@ function setupRecruiterOutreach() {
     properties.setProperty(OUTREACH_STATE_KEY, '{}');
   }
 
-  return 'Setup complete. Update Script Properties, run previewRecruiterContacts(), then installWeekdayMorningTrigger() when ready.';
+  if (!readChunkedProperty_(LEAD_QUEUE_KEY)) {
+    saveLeadQueue_({ leads: [], updatedAt: new Date().toISOString() });
+  }
+
+  return 'Setup complete. Update Script Properties, run loadHunterLeads(), then installRecruiterOutreachWorkflowTriggers() when ready.';
 }
 
 function previewRecruiterContacts() {
@@ -118,7 +133,7 @@ function previewRecruiterThreads() {
 
 function runRecruiterOutreach() {
   return withOutreachLock_(function () {
-    return executeRecruiterOutreach_(getConfig_());
+    return executeQueuedRecruiterOutreach_(getConfig_());
   });
 }
 
@@ -136,7 +151,13 @@ function runScheduledRecruiterOutreach() {
     scheduledConfig.deliveryMode = 'send';
     scheduledConfig.maxContactsPerRun = Math.min(config.maxContactsPerRun, config.scheduledMaxContactsPerRun);
 
-    return executeRecruiterOutreach_(scheduledConfig);
+    return executeQueuedRecruiterOutreach_(scheduledConfig);
+  });
+}
+
+function runScheduledLeadLoad() {
+  return withOutreachLock_(function () {
+    return loadHunterLeads();
   });
 }
 
@@ -153,6 +174,30 @@ function installHourlyTrigger() {
 }
 
 function installWeekdayMorningTrigger() {
+  installWeekdayTrigger_(SCHEDULED_TRIGGER_HANDLER, SCHEDULED_SEND_HOUR);
+
+  return (
+    'Weekday 9:00 AM America/New_York scheduled-send trigger installed. Morning sends use the stored lead queue, send up to ' +
+    DEFAULT_SAFE_SEND_CAP +
+    ' emails by default, and draft overflow up to ' +
+    DEFAULT_SCHEDULED_CONTACT_CAP +
+    ' selected contacts.'
+  );
+}
+
+function installEveningLeadLoadTrigger() {
+  installWeekdayTrigger_(LEAD_LOAD_TRIGGER_HANDLER, LEAD_LOAD_HOUR);
+  return 'Weekday 6:00 PM America/New_York Hunter lead-load trigger installed.';
+}
+
+function installRecruiterOutreachWorkflowTriggers() {
+  removeRecruiterOutreachTriggers();
+  installWeekdayTrigger_(LEAD_LOAD_TRIGGER_HANDLER, LEAD_LOAD_HOUR, { keepExisting: true });
+  installWeekdayTrigger_(SCHEDULED_TRIGGER_HANDLER, SCHEDULED_SEND_HOUR, { keepExisting: true });
+  return 'Two-workflow automation installed: Hunter lead load at 6:00 PM America/New_York and queued outreach send at 9:00 AM America/New_York, Monday through Friday.';
+}
+
+function installWeekdayTrigger_(handlerName, hour, options) {
   const weekdays = [
     ScriptApp.WeekDay.MONDAY,
     ScriptApp.WeekDay.TUESDAY,
@@ -160,37 +205,236 @@ function installWeekdayMorningTrigger() {
     ScriptApp.WeekDay.THURSDAY,
     ScriptApp.WeekDay.FRIDAY,
   ];
+  const triggerOptions = options || {};
 
-  removeRecruiterOutreachTriggers();
+  if (!triggerOptions.keepExisting) {
+    removeTriggersForHandlers_([handlerName]);
+  }
+
   weekdays.forEach(function (weekday) {
-    ScriptApp.newTrigger(SCHEDULED_TRIGGER_HANDLER)
+    ScriptApp.newTrigger(handlerName)
       .timeBased()
       .inTimezone(SCHEDULED_SEND_TIMEZONE)
       .onWeekDay(weekday)
-      .atHour(SCHEDULED_SEND_HOUR)
+      .atHour(hour)
       .nearMinute(0)
       .create();
   });
-
-  return (
-    'Weekday 9:00 AM America/New_York scheduled-send triggers installed. Scheduled runs send up to ' +
-    DEFAULT_SAFE_SEND_CAP +
-    ' emails per day by default, draft overflow up to ' +
-    DEFAULT_SCHEDULED_CONTACT_CAP +
-    ' selected contacts, spread sends across companies, and only send when DELIVERY_MODE is set to "send".'
-  );
 }
 
 function removeRecruiterOutreachTriggers() {
+  removeTriggersForHandlers_(['runRecruiterOutreach', SCHEDULED_TRIGGER_HANDLER, LEAD_LOAD_TRIGGER_HANDLER]);
+  return 'Recruiter outreach triggers removed.';
+}
+
+function removeTriggersForHandlers_(handlerNames) {
+  const names = {};
+  (handlerNames || []).forEach(function (handlerName) {
+    names[handlerName] = true;
+  });
+
   ScriptApp.getProjectTriggers().forEach(function (trigger) {
-    if (
-      trigger.getHandlerFunction() === 'runRecruiterOutreach' ||
-      trigger.getHandlerFunction() === SCHEDULED_TRIGGER_HANDLER
-    ) {
+    if (names[trigger.getHandlerFunction()]) {
       ScriptApp.deleteTrigger(trigger);
     }
   });
-  return 'Recruiter outreach triggers removed.';
+}
+
+
+function loadHunterLeads() {
+  const config = getConfig_();
+  const hunterAccount = ensureHunterSearchCapacity_(config);
+  const queue = loadLeadQueue_();
+  const state = loadOutreachState_();
+  const queuedEmails = buildLeadEmailMap_(queue.leads || []);
+  const result = collectRecruiterContacts_(config, { verifyMissing: false, preview: false });
+  const freshContacts = result.ready.filter(function (contact) {
+    return contact.email && !state[contact.email] && !queuedEmails[contact.email];
+  });
+
+  const queueConfig = copyConfig_(config);
+  queueConfig.maxContactsPerRun = config.maxLeadsStoredPerLoad;
+  queueConfig.maxContactsPerCompanyPerRun = config.maxLeadsPerCompanyPerLoad;
+
+  const selected = selectContactsForRun_(freshContacts, queueConfig, { advanceCursor: false }).contacts;
+  const queuedAt = new Date().toISOString();
+  const newLeads = selected.map(function (contact) {
+    return normalizeQueuedLead_(contact, queuedAt);
+  });
+  const mergedLeads = mergeLeadQueue_(queue.leads || [], newLeads, config, state);
+
+  saveLeadQueue_({
+    leads: mergedLeads,
+    updatedAt: queuedAt,
+  });
+
+  const summary = {
+    action: 'load_leads',
+    hunterSearchesRemaining: getHunterSearchesRemaining_(hunterAccount),
+    hunterResetDate: hunterAccount ? hunterAccount.reset_date || '' : '',
+    foundReadyCount: result.ready.length,
+    freshReadyCount: freshContacts.length,
+    addedCount: newLeads.length,
+    queueCount: mergedLeads.length,
+    added: newLeads.map(summarizeContact_),
+    skippedCount: result.skipped.length,
+  };
+
+  Logger.log(JSON.stringify(summary, null, 2));
+  return JSON.stringify(summary, null, 2);
+}
+
+function previewLeadQueue() {
+  const config = getConfig_();
+  const queue = loadLeadQueue_();
+  const state = loadOutreachState_();
+  const eligible = filterEligibleQueuedLeads_(queue.leads || [], config, state);
+  const selection = selectQueuedContactsForRun_(eligible, config, { advanceCursor: false });
+  const plan = planDelivery_(selection.contacts, config);
+  const summary = {
+    deliveryMode: config.deliveryMode,
+    queueCount: (queue.leads || []).length,
+    eligibleCount: eligible.length,
+    selectedCount: selection.contacts.length,
+    remainingDailyQuota: plan.remainingQuota,
+    sendCount: plan.send.length,
+    draftCount: plan.draft.length,
+    send: plan.send.map(summarizeContact_),
+    draft: plan.draft.map(summarizeContact_),
+  };
+
+  Logger.log(JSON.stringify(summary, null, 2));
+  return JSON.stringify(summary, null, 2);
+}
+
+function executeQueuedRecruiterOutreach_(config) {
+  const queue = loadLeadQueue_();
+  const stateBefore = loadOutreachState_();
+  const eligible = filterEligibleQueuedLeads_(queue.leads || [], config, stateBefore);
+  const selection = selectQueuedContactsForRun_(eligible, config, { advanceCursor: true });
+  const verifiedSelection = verifySelectedContacts_(selection.contacts, config);
+  recordSkippedContacts_(verifiedSelection.skipped, 'verification_rejected');
+  const delivery = deliverContacts_(verifiedSelection.ready, config);
+  const processedEmails = {};
+
+  delivery.processed.forEach(function (item) {
+    processedEmails[item.email] = true;
+  });
+  verifiedSelection.skipped.forEach(function (item) {
+    if (item.email) {
+      processedEmails[item.email] = true;
+    }
+  });
+
+  const stateAfter = loadOutreachState_();
+  const remainingLeads = (queue.leads || []).filter(function (lead) {
+    return lead.email && !processedEmails[lead.email] && !stateAfter[lead.email];
+  });
+
+  saveLeadQueue_({
+    leads: remainingLeads.slice(0, config.maxLeadQueueSize),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const summary = {
+    deliveryMode: config.deliveryMode,
+    queueBeforeCount: (queue.leads || []).length,
+    eligibleCount: eligible.length,
+    selectedCount: selection.contacts.length,
+    verifiedReadyCount: verifiedSelection.ready.length,
+    sentCount: delivery.deliveryPlan.send.length,
+    draftedCount: delivery.deliveryPlan.draft.length,
+    queueAfterCount: remainingLeads.length,
+    remainingDailyQuota: delivery.deliveryPlan.remainingQuota,
+    processed: delivery.processed,
+    verificationSkipped: verifiedSelection.skipped,
+  };
+
+  Logger.log(JSON.stringify(summary, null, 2));
+  return JSON.stringify(summary, null, 2);
+}
+
+function deliverContacts_(contacts, config) {
+  const deliveryPlan = planDelivery_(contacts, config);
+  if (!contacts.length) {
+    return {
+      deliveryPlan: deliveryPlan,
+      processed: [],
+    };
+  }
+
+  const resumeBlob = DriveApp.getFileById(config.resumeFileId).getBlob();
+  const labels = {
+    drafted: GmailApp.getUserLabelByName(LABEL_NAMES.drafted),
+    sent: GmailApp.getUserLabelByName(LABEL_NAMES.sent),
+  };
+  const state = loadOutreachState_();
+  const processed = [];
+
+  deliveryPlan.send
+    .map(function (contact, index) {
+      return { contact: contact, action: 'send', sendIndex: index };
+    })
+    .concat(
+      deliveryPlan.draft.map(function (contact) {
+        return { contact: contact, action: 'draft', sendIndex: -1 };
+      })
+    )
+    .forEach(function (item) {
+      const contact = item.contact;
+      const action = item.action;
+      const subject = buildSubject_(config, contact);
+      const body = buildOutreachBody_(config, contact);
+      const options = {
+        attachments: [resumeBlob.copyBlob()],
+        htmlBody: plainTextToHtml_(body),
+        name: config.fullName,
+      };
+
+      if (action === 'send') {
+        GmailApp.sendEmail(contact.email, subject, body, options);
+        const threads = GmailApp.search('in:sent to:' + contact.email, 0, 1);
+        if (threads.length) {
+          threads[0].addLabel(labels.sent);
+        }
+
+        if (item.sendIndex < deliveryPlan.send.length - 1) {
+          Utilities.sleep(SEND_DELAY_MS);
+        }
+      } else {
+        const draft = GmailApp.createDraft(contact.email, subject, body, options);
+        draft.getMessage().getThread().addLabel(labels.drafted);
+      }
+
+      state[contact.email] = {
+        status: action,
+        companyDomain: contact.companyDomain,
+        companyName: contact.companyName,
+        position: contact.position || '',
+        verificationStatus: contact.verificationStatus || '',
+        targetType: contact.targetType || '',
+        updatedAt: new Date().toISOString(),
+      };
+
+      processed.push({
+        action: action,
+        email: contact.email,
+        fullName: contact.fullName,
+        companyName: contact.companyName,
+        companyDomain: contact.companyDomain,
+        position: contact.position,
+        targetType: contact.targetType || '',
+        verificationStatus: contact.verificationStatus,
+        confidence: contact.confidence,
+      });
+    });
+
+  saveOutreachState_(state);
+
+  return {
+    deliveryPlan: deliveryPlan,
+    processed: processed,
+  };
 }
 
 function executeRecruiterOutreach_(config) {
@@ -321,6 +565,11 @@ function clearOutreachState() {
   properties.setProperty(OUTREACH_STATE_KEY, '{}');
   properties.deleteProperty(COMPANY_CURSOR_KEY);
   return 'Outreach state and company rotation cleared.';
+}
+
+function clearLeadQueue() {
+  saveLeadQueue_({ leads: [], updatedAt: new Date().toISOString() });
+  return 'Lead queue cleared.';
 }
 
 function collectRecruiterContacts_(config, options) {
@@ -843,6 +1092,16 @@ function getConfig_() {
       'MAX_CONTACTS_PER_COMPANY_PER_RUN'
     ),
     maxSendsPerRun: parsePositiveInt_(properties.MAX_SENDS_PER_RUN || String(DEFAULT_SAFE_SEND_CAP), 'MAX_SENDS_PER_RUN'),
+    maxLeadsStoredPerLoad: parsePositiveInt_(
+      properties.MAX_LEADS_STORED_PER_LOAD || String(DEFAULT_MAX_LEADS_STORED_PER_LOAD),
+      'MAX_LEADS_STORED_PER_LOAD'
+    ),
+    maxLeadsPerCompanyPerLoad: parsePositiveInt_(properties.MAX_LEADS_PER_COMPANY_PER_LOAD || '5', 'MAX_LEADS_PER_COMPANY_PER_LOAD'),
+    maxLeadQueueSize: parsePositiveInt_(properties.MAX_LEAD_QUEUE_SIZE || String(DEFAULT_MAX_LEAD_QUEUE_SIZE), 'MAX_LEAD_QUEUE_SIZE'),
+    maxEmailsPerCompanyPerDay: parsePositiveInt_(
+      properties.MAX_EMAILS_PER_COMPANY_PER_DAY || String(DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY),
+      'MAX_EMAILS_PER_COMPANY_PER_DAY'
+    ),
     scheduledMaxContactsPerRun: parsePositiveInt_(
       properties.SCHEDULED_MAX_CONTACTS_PER_RUN || properties.MAX_CONTACTS_PER_RUN || String(DEFAULT_SCHEDULED_CONTACT_CAP),
       'SCHEDULED_MAX_CONTACTS_PER_RUN'
@@ -904,6 +1163,198 @@ function loadOutreachState_() {
 
 function saveOutreachState_(state) {
   PropertiesService.getScriptProperties().setProperty(OUTREACH_STATE_KEY, JSON.stringify(state || {}));
+}
+
+
+
+function recordSkippedContacts_(contacts, status) {
+  if (!contacts || !contacts.length) {
+    return;
+  }
+
+  const state = loadOutreachState_();
+  contacts.forEach(function (contact) {
+    const email = normalizeEmail_(contact.email || '');
+    if (!email) {
+      return;
+    }
+
+    state[email] = {
+      status: status || contact.reason || 'skipped',
+      companyDomain: normalizeDomain_(contact.companyDomain || ''),
+      companyName: contact.companyName || '',
+      position: contact.position || '',
+      verificationStatus: contact.verificationStatus || '',
+      updatedAt: new Date().toISOString(),
+    };
+  });
+  saveOutreachState_(state);
+}
+
+function loadLeadQueue_() {
+  const raw = readChunkedProperty_(LEAD_QUEUE_KEY);
+  const parsed = safeJsonParse_(raw || '{}', {});
+
+  if (Array.isArray(parsed)) {
+    return { leads: parsed, updatedAt: '' };
+  }
+
+  return {
+    leads: Array.isArray(parsed.leads) ? parsed.leads : [],
+    updatedAt: parsed.updatedAt || '',
+  };
+}
+
+function saveLeadQueue_(queue) {
+  writeChunkedProperty_(LEAD_QUEUE_KEY, JSON.stringify(queue || { leads: [], updatedAt: '' }));
+}
+
+function readChunkedProperty_(baseKey) {
+  const properties = PropertiesService.getScriptProperties();
+  const chunkCount = Number(properties.getProperty(baseKey + '_CHUNKS') || '0');
+
+  if (!chunkCount) {
+    return properties.getProperty(baseKey) || '';
+  }
+
+  let value = '';
+  for (let index = 0; index < chunkCount; index += 1) {
+    value += properties.getProperty(baseKey + '_' + index) || '';
+  }
+
+  return value;
+}
+
+function writeChunkedProperty_(baseKey, value) {
+  const properties = PropertiesService.getScriptProperties();
+  const oldChunkCount = Number(properties.getProperty(baseKey + '_CHUNKS') || '0');
+  const text = String(value || '');
+  const chunkCount = Math.ceil(text.length / LEAD_QUEUE_CHUNK_SIZE) || 1;
+
+  properties.deleteProperty(baseKey);
+  for (let oldIndex = 0; oldIndex < oldChunkCount; oldIndex += 1) {
+    properties.deleteProperty(baseKey + '_' + oldIndex);
+  }
+
+  for (let index = 0; index < chunkCount; index += 1) {
+    properties.setProperty(baseKey + '_' + index, text.slice(index * LEAD_QUEUE_CHUNK_SIZE, (index + 1) * LEAD_QUEUE_CHUNK_SIZE));
+  }
+  properties.setProperty(baseKey + '_CHUNKS', String(chunkCount));
+}
+
+function buildLeadEmailMap_(leads) {
+  const map = {};
+  (leads || []).forEach(function (lead) {
+    if (lead.email) {
+      map[normalizeEmail_(lead.email)] = true;
+    }
+  });
+  return map;
+}
+
+function normalizeQueuedLead_(contact, queuedAt) {
+  const normalized = copyConfig_(contact);
+  normalized.email = normalizeEmail_(normalized.email || '');
+  normalized.companyDomain = normalizeDomain_(normalized.companyDomain || '');
+  normalized.targetType = normalized.targetType || 'recruiter';
+  normalized.queuedAt = queuedAt;
+  return normalized;
+}
+
+function mergeLeadQueue_(existingLeads, newLeads, config, state) {
+  const seen = {};
+  const merged = [];
+
+  function addLead_(lead) {
+    const email = normalizeEmail_(lead.email || '');
+    if (!email || seen[email] || state[email]) {
+      return;
+    }
+
+    const normalized = normalizeQueuedLead_(lead, lead.queuedAt || new Date().toISOString());
+    seen[email] = true;
+    merged.push(normalized);
+  }
+
+  (existingLeads || []).forEach(addLead_);
+  (newLeads || []).forEach(addLead_);
+  return merged.slice(0, config.maxLeadQueueSize);
+}
+
+function filterEligibleQueuedLeads_(leads, config, state) {
+  const seen = {};
+  const blockedCompaniesToday = getCompaniesContactedToday_(state);
+  const eligible = [];
+
+  (leads || []).forEach(function (lead) {
+    const email = normalizeEmail_(lead.email || '');
+    const companyDomain = normalizeDomain_(lead.companyDomain || '');
+    const contact = normalizeQueuedLead_(lead, lead.queuedAt || '');
+    contact.targetType = contact.targetType || getTargetType_(contact, config);
+
+    if (!email || seen[email] || state[email] || !contact.targetType) {
+      return;
+    }
+
+    if (companyDomain && blockedCompaniesToday[companyDomain]) {
+      return;
+    }
+
+    seen[email] = true;
+    eligible.push(contact);
+  });
+
+  return eligible;
+}
+
+function selectQueuedContactsForRun_(leads, config, options) {
+  const selectionConfig = copyConfig_(config);
+  selectionConfig.maxContactsPerCompanyPerRun = Math.min(config.maxContactsPerCompanyPerRun, config.maxEmailsPerCompanyPerDay);
+  return selectContactsForRun_(leads, selectionConfig, options);
+}
+
+function verifySelectedContacts_(contacts, config) {
+  const ready = [];
+  const skipped = [];
+
+  (contacts || []).forEach(function (contact) {
+    const hydrated = normalizeQueuedLead_(contact, contact.queuedAt || '');
+    if (!hydrated.verificationStatus) {
+      hydrateVerificationStatus_(hydrated, config);
+    }
+
+    if (passesVerificationGate_(hydrated, config)) {
+      ready.push(hydrated);
+    } else {
+      skipped.push(buildSkipRecord_(hydrated, 'verification_rejected'));
+    }
+  });
+
+  return { ready: ready, skipped: skipped };
+}
+
+function getCompaniesContactedToday_(state) {
+  const companies = {};
+  const today = Utilities.formatDate(new Date(), SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd');
+
+  Object.keys(state || {}).forEach(function (email) {
+    const item = state[email] || {};
+    if (item.status !== 'send') {
+      return;
+    }
+
+    const updatedAt = item.updatedAt ? new Date(item.updatedAt) : null;
+    if (!updatedAt || Utilities.formatDate(updatedAt, SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd') !== today) {
+      return;
+    }
+
+    const companyDomain = normalizeDomain_(item.companyDomain || '');
+    if (companyDomain) {
+      companies[companyDomain] = true;
+    }
+  });
+
+  return companies;
 }
 
 function deriveCompanyName_(domain, record) {
