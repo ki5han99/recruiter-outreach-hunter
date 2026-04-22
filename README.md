@@ -67,7 +67,7 @@ The deploy script:
 - Morning send runs use the stored queue only; they do not query Hunter live.
 - Scheduled send runs select up to 15 queued contacts per day by default, auto-send up to 10, and draft the overflow so the batch stays conservative.
 - `MAX_SENDS_PER_RUN` controls the automatic send cap, and `SCHEDULED_MAX_CONTACTS_PER_RUN` controls how many total queued contacts the morning run can prepare.
-- Each send run defaults to one email per company per day using `MAX_EMAILS_PER_COMPANY_PER_DAY=1`, so repeated runs do not keep hitting Google or Motion Recruitment on the same day.
+- Each send run defaults to one email per company per day using `MAX_EMAILS_PER_COMPANY_PER_DAY=1`, and `COMPANY_COOLDOWN_DAYS=1` prevents sending to the same company today or yesterday.
 
 ## Main Properties
 
@@ -83,6 +83,7 @@ The deploy script:
 - `DECISION_MAKER_FUNCTION_KEYWORDS`: Data-platform function words that must pair with the leadership role words.
 - `MAX_CONTACTS_PER_COMPANY_PER_RUN`: Limits how many target contacts from one company can be selected in one run.
 - `MAX_EMAILS_PER_COMPANY_PER_DAY`: Limits how many emails can be sent to one company per day. Default `1`.
+- `COMPANY_COOLDOWN_DAYS`: Prevents selecting companies contacted within this many previous days, plus today. Default `1`, which blocks back-to-back-day outreach to the same company.
 - `MAX_SENDS_PER_RUN`: Conservative auto-send cap for any run using `DELIVERY_MODE=send`.
 - `SCHEDULED_MAX_CONTACTS_PER_RUN`: Total queued contacts the weekday morning send can process before it drafts the overflow.
 - `MAX_LEADS_STORED_PER_LOAD`: Maximum fresh Hunter leads to add during each evening load.
@@ -106,11 +107,11 @@ The deploy script:
 - Automatic sends are paced with a short delay between emails to avoid bursty delivery.
 - Auto-send batches are also capped by the script's remaining daily mail quota before any emails are sent.
 - The sender skips any email already in `OUTREACH_STATE_JSON`, so the same recruiter is not sent twice.
-- The sender skips companies already sent today, so repeated same-day runs do not keep sending to the same company.
+- The sender skips companies already sent today or yesterday by default, so it does not contact the same company two days in a row.
 
 ## Safer Workflow
 
-1. Add enough target domains to support the number of daily emails you want. With `MAX_EMAILS_PER_COMPANY_PER_DAY=1`, 20 daily sends require at least 20 companies with eligible leads.
+1. Add enough target domains to support the number of daily emails you want. With `MAX_EMAILS_PER_COMPANY_PER_DAY=1` and `COMPANY_COOLDOWN_DAYS=1`, 20 daily sends require a larger rotating company pool, usually 40+ companies, so the script can avoid contacting the same company on consecutive days.
 2. Run `loadHunterLeads()` in the evening or manually when you want to refresh the queue.
 3. Run `previewLeadQueue()` to confirm the queued names, titles, and companies look legitimate.
 4. Run `runRecruiterOutreach()` in draft mode if you want to review one batch first.

@@ -19,6 +19,7 @@ const DEFAULT_MAX_CONTACTS_PER_COMPANY_PER_RUN = 1;
 const DEFAULT_MAX_LEADS_STORED_PER_LOAD = 50;
 const DEFAULT_MAX_LEAD_QUEUE_SIZE = 250;
 const DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY = 1;
+const DEFAULT_COMPANY_COOLDOWN_DAYS = 1;
 const SEND_DELAY_MS = 2000;
 
 const DEFAULT_INTRO_TEMPLATE = [
@@ -68,6 +69,7 @@ function setupRecruiterOutreach() {
     MAX_LEADS_PER_COMPANY_PER_LOAD: '5',
     MAX_LEAD_QUEUE_SIZE: String(DEFAULT_MAX_LEAD_QUEUE_SIZE),
     MAX_EMAILS_PER_COMPANY_PER_DAY: String(DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY),
+    COMPANY_COOLDOWN_DAYS: String(DEFAULT_COMPANY_COOLDOWN_DAYS),
     ALLOWED_VERIFICATION_STATUSES: 'valid',
     MIN_ACCEPT_ALL_SCORE: '90',
     RECRUITER_POSITION_KEYWORDS:
@@ -1102,6 +1104,10 @@ function getConfig_() {
       properties.MAX_EMAILS_PER_COMPANY_PER_DAY || String(DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY),
       'MAX_EMAILS_PER_COMPANY_PER_DAY'
     ),
+    companyCooldownDays: parseNonNegativeInt_(
+      properties.COMPANY_COOLDOWN_DAYS || String(DEFAULT_COMPANY_COOLDOWN_DAYS),
+      'COMPANY_COOLDOWN_DAYS'
+    ),
     scheduledMaxContactsPerRun: parsePositiveInt_(
       properties.SCHEDULED_MAX_CONTACTS_PER_RUN || properties.MAX_CONTACTS_PER_RUN || String(DEFAULT_SCHEDULED_CONTACT_CAP),
       'SCHEDULED_MAX_CONTACTS_PER_RUN'
@@ -1283,7 +1289,7 @@ function mergeLeadQueue_(existingLeads, newLeads, config, state) {
 
 function filterEligibleQueuedLeads_(leads, config, state) {
   const seen = {};
-  const blockedCompaniesToday = getCompaniesContactedToday_(state);
+  const blockedCompaniesRecently = getCompaniesContactedWithinCooldown_(state, config.companyCooldownDays);
   const eligible = [];
 
   (leads || []).forEach(function (lead) {
@@ -1296,7 +1302,7 @@ function filterEligibleQueuedLeads_(leads, config, state) {
       return;
     }
 
-    if (companyDomain && blockedCompaniesToday[companyDomain]) {
+    if (companyDomain && blockedCompaniesRecently[companyDomain]) {
       return;
     }
 
@@ -1333,9 +1339,16 @@ function verifySelectedContacts_(contacts, config) {
   return { ready: ready, skipped: skipped };
 }
 
-function getCompaniesContactedToday_(state) {
+function getCompaniesContactedWithinCooldown_(state, cooldownDays) {
   const companies = {};
-  const today = Utilities.formatDate(new Date(), SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd');
+  const blockedDates = {};
+  const now = new Date();
+  const dayCount = Math.max(0, Number(cooldownDays) || 0);
+
+  for (let offset = 0; offset <= dayCount; offset += 1) {
+    const date = new Date(now.getTime() - offset * 24 * 60 * 60 * 1000);
+    blockedDates[Utilities.formatDate(date, SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd')] = true;
+  }
 
   Object.keys(state || {}).forEach(function (email) {
     const item = state[email] || {};
@@ -1344,7 +1357,8 @@ function getCompaniesContactedToday_(state) {
     }
 
     const updatedAt = item.updatedAt ? new Date(item.updatedAt) : null;
-    if (!updatedAt || Utilities.formatDate(updatedAt, SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd') !== today) {
+    const sentDate = updatedAt ? Utilities.formatDate(updatedAt, SCHEDULED_SEND_TIMEZONE, 'yyyy-MM-dd') : '';
+    if (!sentDate || !blockedDates[sentDate]) {
       return;
     }
 
@@ -1565,6 +1579,15 @@ function parsePositiveInt_(value, key) {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
     throw new Error(key + ' must be a positive integer.');
+  }
+
+  return parsed;
+}
+
+function parseNonNegativeInt_(value, key) {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(key + ' must be zero or a positive integer.');
   }
 
   return parsed;
