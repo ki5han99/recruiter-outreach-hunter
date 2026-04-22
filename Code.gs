@@ -21,6 +21,7 @@ const DEFAULT_MAX_LEADS_STORED_PER_LOAD = 50;
 const DEFAULT_MAX_LEAD_QUEUE_SIZE = 250;
 const DEFAULT_MAX_EMAILS_PER_COMPANY_PER_DAY = 1;
 const DEFAULT_COMPANY_COOLDOWN_DAYS = 1;
+const DEFAULT_HUNTER_DEPARTMENTS = 'hr,it,management,executive';
 const SEND_DELAY_MS = 2000;
 
 const DEFAULT_INTRO_TEMPLATE = [
@@ -57,7 +58,8 @@ function setupRecruiterOutreach() {
     DELIVERY_MODE: 'draft',
     HUNTER_API_KEY: 'PUT_HUNTER_API_KEY_HERE',
     TARGET_DOMAINS: 'microsoft.com,meta.com,fanduel.com,google.com,insightglobal.com,walmart.com,motionrecruitment.com',
-    HUNTER_DEPARTMENTS: 'hr',
+    HUNTER_DEPARTMENTS: DEFAULT_HUNTER_DEPARTMENTS,
+    HUNTER_INCLUDE_UNSCOPED_SEARCH: 'false',
     HUNTER_EMAIL_TYPE: 'personal',
     HUNTER_SENIORITIES: 'senior,executive',
     MIN_CONFIDENCE: '85',
@@ -665,7 +667,7 @@ function collectRecruiterContacts_(config, options) {
 function fetchHunterContactsForDomain_(domain, config) {
   const seen = {};
   const combined = [];
-  const departmentFilters = uniqueList_(config.hunterDepartments.concat(['']));
+  const departmentFilters = buildHunterDepartmentFilters_(config);
 
   function mergeContacts_(department) {
     const params = {
@@ -921,8 +923,17 @@ function getHunterSearchesRemaining_(account) {
 }
 
 function estimateHunterDomainSearchCalls_(config) {
-  const departmentFilters = uniqueList_(config.hunterDepartments.concat(['']));
+  const departmentFilters = buildHunterDepartmentFilters_(config);
   return config.targetDomains.length * Math.max(1, departmentFilters.length);
+}
+
+function buildHunterDepartmentFilters_(config) {
+  const departments = uniqueList_(config.hunterDepartments || []);
+  if (config.hunterIncludeUnscopedSearch) {
+    return uniqueList_(departments.concat(['']));
+  }
+
+  return departments.length ? departments : [''];
 }
 
 function ensureHunterSearchCapacity_(config) {
@@ -1112,7 +1123,8 @@ function getConfig_() {
     deliveryMode: (properties.DELIVERY_MODE || 'draft').toLowerCase(),
     hunterApiKey: getRequiredProperty_(properties, 'HUNTER_API_KEY'),
     targetDomains: parseDomainList_(getRequiredProperty_(properties, 'TARGET_DOMAINS')),
-    hunterDepartments: parseCsv_(properties.HUNTER_DEPARTMENTS || properties.HUNTER_DEPARTMENT || 'hr'),
+    hunterDepartments: parseCsv_(properties.HUNTER_DEPARTMENTS || properties.HUNTER_DEPARTMENT || DEFAULT_HUNTER_DEPARTMENTS),
+    hunterIncludeUnscopedSearch: parseBoolean_(properties.HUNTER_INCLUDE_UNSCOPED_SEARCH || 'false', 'HUNTER_INCLUDE_UNSCOPED_SEARCH'),
     hunterEmailType: (properties.HUNTER_EMAIL_TYPE || 'personal').trim(),
     hunterSeniorities: parseCsv_(properties.HUNTER_SENIORITIES || 'senior,executive'),
     minConfidence: parsePositiveInt_(properties.MIN_CONFIDENCE || '85', 'MIN_CONFIDENCE'),
@@ -1668,4 +1680,17 @@ function parseNonNegativeInt_(value, key) {
   }
 
   return parsed;
+}
+
+function parseBoolean_(value, key) {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'true' || normalized === 'yes' || normalized === '1') {
+    return true;
+  }
+
+  if (normalized === 'false' || normalized === 'no' || normalized === '0' || normalized === '') {
+    return false;
+  }
+
+  throw new Error(key + ' must be true or false.');
 }

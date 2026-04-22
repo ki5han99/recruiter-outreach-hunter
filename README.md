@@ -74,7 +74,8 @@ The deploy script:
 
 - `HUNTER_API_KEY`: Your Hunter API key.
 - `TARGET_DOMAINS`: Comma-separated or newline-separated list of company domains.
-- `HUNTER_DEPARTMENTS`: Default `hr`. The script also runs an unscoped fallback search so engineering-side decision makers can still be discovered.
+- `HUNTER_DEPARTMENTS`: Default `hr,it,management,executive`, so Hunter is queried for recruiter, IT/engineering, management, and executive contacts up front.
+- `HUNTER_INCLUDE_UNSCOPED_SEARCH`: Default `false`. Set to `true` only if you want an extra broad Hunter search after the department-scoped searches.
 - `HUNTER_EMAIL_TYPE`: Default `personal`.
 - `HUNTER_SENIORITIES`: Default `senior,executive`.
 - `MIN_CONFIDENCE`: Minimum Hunter confidence score before outreach.
