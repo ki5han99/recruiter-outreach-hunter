@@ -25,6 +25,7 @@ const DEFAULT_HUNTER_DEPARTMENTS = 'hr,it,management,executive';
 const DEFAULT_HUNTER_REQUEST_LIMIT = 10;
 const DEFAULT_HUNTER_REQUEST_DELAY_MS = 1000;
 const DEFAULT_MAX_DOMAINS_PER_LEAD_LOAD = 12;
+const DEFAULT_SKIP_DOMAIN_ON_FETCH_ERROR = 'true';
 const SEND_DELAY_MS = 2000;
 
 const DEFAULT_INTRO_TEMPLATE = [
@@ -67,6 +68,7 @@ function setupRecruiterOutreach() {
     HUNTER_REQUEST_LIMIT: String(DEFAULT_HUNTER_REQUEST_LIMIT),
     HUNTER_REQUEST_DELAY_MS: String(DEFAULT_HUNTER_REQUEST_DELAY_MS),
     MAX_DOMAINS_PER_LEAD_LOAD: String(DEFAULT_MAX_DOMAINS_PER_LEAD_LOAD),
+    SKIP_DOMAIN_ON_FETCH_ERROR: DEFAULT_SKIP_DOMAIN_ON_FETCH_ERROR,
     HUNTER_EMAIL_TYPE: 'personal',
     HUNTER_SENIORITIES: 'senior,executive',
     MIN_CONFIDENCE: '85',
@@ -631,7 +633,18 @@ function collectRecruiterContacts_(config, options) {
     }
 
     searchedDomains.push(domain);
-    const records = fetchHunterContactsForDomain_(domain, config);
+    let records = [];
+    try {
+      records = fetchHunterContactsForDomain_(domain, config);
+    } catch (error) {
+      if (config.skipDomainOnFetchError && isBandwidthQuotaError_(error)) {
+        skipped.push({ companyDomain: domain, reason: 'fetch_bandwidth_quota', message: String(error.message || error) });
+        return;
+      }
+
+      throw error;
+    }
+
     records.forEach(function (record) {
       const normalizedEmail = normalizeEmail_(record.value || record.email || '');
       const contact = mapHunterRecordToContact_(record, domain);
@@ -875,7 +888,7 @@ function fetchHunterJson_(path, params, apiKey) {
 
 function buildUrlFetchError_(error) {
   const message = redactSensitiveUrlParams_(String((error && error.message) || error || 'unknown error'));
-  if (message.toLowerCase().indexOf('bandwidth quota exceeded') !== -1) {
+  if (isBandwidthQuotaMessage_(message)) {
     return new Error(
       'Apps Script UrlFetch bandwidth quota exceeded while calling Hunter. Reduce HUNTER_REQUEST_LIMIT or MAX_CONTACTS_PER_DOMAIN, then wait a few minutes before retrying. Details: ' +
         message
@@ -887,6 +900,14 @@ function buildUrlFetchError_(error) {
 
 function redactSensitiveUrlParams_(text) {
   return String(text || '').replace(/api_key=[^&\s]+/g, 'api_key=REDACTED');
+}
+
+function isBandwidthQuotaError_(error) {
+  return isBandwidthQuotaMessage_(String((error && error.message) || error || ''));
+}
+
+function isBandwidthQuotaMessage_(message) {
+  return String(message || '').toLowerCase().indexOf('bandwidth quota exceeded') !== -1;
 }
 
 function buildHunterApiError_(statusCode, payload, rawText, apiKey) {
@@ -1178,6 +1199,7 @@ function getConfig_() {
       properties.HUNTER_REQUEST_DELAY_MS || String(DEFAULT_HUNTER_REQUEST_DELAY_MS),
       'HUNTER_REQUEST_DELAY_MS'
     ),
+    skipDomainOnFetchError: parseBoolean_(properties.SKIP_DOMAIN_ON_FETCH_ERROR || DEFAULT_SKIP_DOMAIN_ON_FETCH_ERROR, 'SKIP_DOMAIN_ON_FETCH_ERROR'),
     hunterEmailType: (properties.HUNTER_EMAIL_TYPE || 'personal').trim(),
     hunterSeniorities: parseCsv_(properties.HUNTER_SENIORITIES || 'senior,executive'),
     minConfidence: parsePositiveInt_(properties.MIN_CONFIDENCE || '85', 'MIN_CONFIDENCE'),

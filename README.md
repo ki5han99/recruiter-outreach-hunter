@@ -82,6 +82,7 @@ The deploy script:
 - `HUNTER_SENIORITIES`: Default `senior,executive`.
 - `MIN_CONFIDENCE`: Minimum Hunter confidence score before outreach.
 - `MAX_DOMAINS_PER_LEAD_LOAD`: Maximum company domains queried by one evening lead-load run. Default `12`, so large target lists rotate over multiple days instead of overloading Apps Script.
+- `SKIP_DOMAIN_ON_FETCH_ERROR`: Default `true`. If a single domain triggers an Apps Script fetch bandwidth error, the loader skips that company and continues instead of aborting the whole run.
 - `RECRUITER_POSITION_KEYWORDS`: Recruiter and talent-acquisition title keywords.
 - `DECISION_MAKER_POSITION_KEYWORDS`: Explicit hiring-manager and data-leadership titles to include.
 - `DECISION_MAKER_ROLE_KEYWORDS`: Leadership role words like manager, head, and director.
